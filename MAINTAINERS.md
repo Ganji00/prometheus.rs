@@ -15,3 +15,4 @@ Monolith maintainers hold approval authority over default behavior, single-node 
 * Bartłomiej Płotka (<bwplotka@gmail.com> / @bwplotka)
 * Michael Hoffmann (<mhoffm@posteo.de> / @MichaHoffmann)
 * György Krajcsovits (<gyorgy.krajcsovits@grafana.com> / @krajorama)
+* Saswata Mukherjee (<saswata.mukhe@gmail.com> / @saswatamcode)
