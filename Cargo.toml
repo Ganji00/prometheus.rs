@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/schema",
     "crates/tsdb",
 ]
 
@@ -12,7 +13,16 @@ license = "Apache-2.0"
 repository = "https://github.com/prometheus-community/prometheus.rs"
 
 [workspace.dependencies]
+prometheus-schema = { version = "0.1.0", path = "crates/schema" }
 prometheus-tsdb = { version = "0.1.0", path = "crates/tsdb" }
+
+arrow-array = "60.2.0"
+arrow-buffer = "60.2.0"
+arrow-schema = "60.2.0"
+parquet-variant = "60.2.0"
+parquet-variant-compute = "60.2.0"
+thiserror = "2.0"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"
