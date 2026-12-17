@@ -23,3 +23,12 @@ xxhash-rust.workspace = true
 [build-dependencies]
 prost-build.workspace = true
 protox.workspace = true
+
+[dev-dependencies]
+benchfmt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "rw2_decode"
+harness = false
