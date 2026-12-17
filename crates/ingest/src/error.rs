@@ -1,0 +1,65 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Error types for ingestion framing, decoding, and Arrow batch assembly.
+
+use thiserror::Error;
+
+/// Error returned while validating or decoding an ingestion payload.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum IngestError {
+    /// HTTP `Content-Type` is missing, malformed, or unsupported.
+    #[error("unsupported content type: {0}")]
+    UnsupportedContentType(String),
+
+    /// HTTP `Content-Encoding` is malformed, repeated, or unsupported.
+    #[error("unsupported content encoding: {0}")]
+    UnsupportedContentEncoding(String),
+
+    /// Compressed or decompressed request payload exceeded the configured byte limit.
+    #[error("payload exceeds maximum size of {limit} bytes")]
+    PayloadTooLarge {
+        /// Configured byte limit that was exceeded.
+        limit: usize,
+    },
+
+    /// Decompression of a compressed wire payload failed.
+    #[error("decompression failed: {0}")]
+    Decompress(String),
+
+    /// Protobuf wire decoding failed.
+    #[error("protobuf decode failed: {0}")]
+    ProtoDecode(String),
+
+    /// Payload violated protocol validation rules (for example invalid symbol index or missing `__name__`).
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
+    /// Building an Apache Arrow array or `RecordBatch` failed.
+    #[error("arrow error: {0}")]
+    Arrow(#[from] arrow_schema::ArrowError),
+}
+
+impl IngestError {
+    /// Maps this error to the corresponding HTTP status code for remote-write receivers.
+    #[must_use]
+    pub const fn http_status_code(&self) -> u16 {
+        match self {
+            Self::UnsupportedContentType(_) | Self::UnsupportedContentEncoding(_) => 415,
+            Self::PayloadTooLarge { .. } => 413,
+            Self::Decompress(_) | Self::ProtoDecode(_) | Self::InvalidRequest(_) => 400,
+            Self::Arrow(_) => 500,
+        }
+    }
+}
