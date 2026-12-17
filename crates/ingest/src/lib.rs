@@ -13,13 +13,11 @@
 
 //! Direct-to-Arrow ingestion normalization for Prometheus.rs.
 //!
-//! Decodes wire metric payloads into canonical Apache Arrow `RecordBatch`es
-//! without allocating per-series Go-style structs.
+//! Decodes wire metric payloads into canonical `prometheus-schema` (`chunk_hot_variant_v1`)
+//! Apache Arrow `RecordBatch`es.
 
-mod batch_builder;
 pub mod decompress;
 pub mod error;
-pub mod hash;
 pub mod proto;
 pub mod rw2;
 pub mod schema;
@@ -29,13 +27,12 @@ pub use decompress::{
     RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,
 };
 pub use error::IngestError;
-pub use hash::{hash_series_labels, hash_sorted_labels};
+pub use prometheus_schema::{
+    COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID,
+    FileMeta, STALE_NAN, STALE_NAN_BITS, Sample, SchemaConfig, compute_series_id, is_stale_nan,
+};
 pub use rw2::{
     HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS, HEADER_WRITTEN_SAMPLES, Rw2Config,
     Rw2Decoder, Rw2ResponseHeaders,
 };
-pub use schema::{
-    DEFAULT_MAX_LABEL_COLUMNS, EXTRA_LABELS_COLUMN, HISTOGRAM_COLUMN, IngestBatch, IngestConfig,
-    IngestStats, LABEL_COLUMN_PREFIX, METRIC_NAME_COLUMN, SERIES_ID_COLUMN, STALE_NAN,
-    STALE_NAN_BITS, TIMESTAMP_COLUMN, VALUE_COLUMN, is_stale_nan,
-};
+pub use schema::{IngestBatch, IngestConfig, IngestStats};

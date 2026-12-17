@@ -13,20 +13,16 @@
 
 //! Direct-to-Arrow decoder for Prometheus Remote Write 2.0 (`io.prometheus.write.v2.Request`).
 
-use std::sync::Arc;
-
-use arrow_array::StringViewArray;
+use prometheus_schema::{COL_NAME, ChunkBatchBuilder, Sample};
 use prost::Message;
 
-use crate::batch_builder::CanonicalBatchBuilder;
 use crate::decompress::{
     Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, Decompressor,
     parse_content_encoding, parse_rw2_content_type,
 };
 use crate::error::IngestError;
-use crate::hash::{hash_sorted_labels, is_replica_label};
 use crate::proto::write_v2;
-use crate::schema::{IngestBatch, IngestConfig, IngestStats, METRIC_NAME_COLUMN};
+use crate::schema::{IngestBatch, IngestConfig, IngestStats};
 
 /// HTTP response header reporting written float samples per Remote Write 2.0.
 pub const HEADER_WRITTEN_SAMPLES: &str = "X-Prometheus-Remote-Write-Written-Samples";
@@ -114,19 +110,14 @@ impl Rw2Config {
 }
 
 /// Reusable Remote Write 2.0 decoder converting HTTP/protobuf payloads directly
-/// into canonical Apache Arrow `RecordBatch`es.
-///
-/// Maps `Request.symbols` once into a shared `StringViewArray` referenced by
-/// `DictionaryArray<UInt32Type>` columns without per-sample string copies.
+/// into canonical `chunk_hot_variant_v1` Apache Arrow `RecordBatch`es.
 pub struct Rw2Decoder {
     config: Rw2Config,
     decompressor: Decompressor,
     /// Reusable prost message buffer so `Vec` allocations inside `Request` are recycled.
     proto_req: write_v2::Request,
-    /// Reusable per-series scratch for `(key_sym, val_sym)` pairs.
+    /// Reusable per-series scratch for validated `(key_sym, val_sym)` pairs.
     label_pairs: Vec<(u32, u32)>,
-    /// Reusable per-series scratch for promoted `(col_idx, val_sym)` pairs.
-    promoted_scratch: Vec<(usize, u32)>,
 }
 
 impl Default for Rw2Decoder {
@@ -144,7 +135,6 @@ impl Rw2Decoder {
             decompressor: Decompressor::new(),
             proto_req: write_v2::Request::default(),
             label_pairs: Vec::new(),
-            promoted_scratch: Vec::new(),
         }
     }
 
@@ -225,7 +215,6 @@ impl Rw2Decoder {
             ));
         }
 
-        let mut total_samples: usize = 0;
         let mut stats = IngestStats {
             series: req.timeseries.len() as u64,
             ..IngestStats::default()
@@ -242,20 +231,11 @@ impl Rw2Decoder {
                     "timeseries[{ts_idx}] has no samples, histograms, or exemplars"
                 )));
             }
-            total_samples = total_samples
-                .checked_add(ts.samples.len())
-                .ok_or_else(|| IngestError::InvalidRequest("sample count overflow".to_owned()))?;
             stats.skipped_histograms += ts.histograms.len() as u64;
             stats.skipped_exemplars += ts.exemplars.len() as u64;
         }
 
-        let symbol_values = Arc::new(StringViewArray::from_iter_values(
-            symbols.iter().map(String::as_str),
-        ));
-
-        let mut builder =
-            CanonicalBatchBuilder::new(total_samples, self.config.ingest.max_label_columns);
-        let mut overflow_scratch: Vec<(&str, &str)> = Vec::new();
+        let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema.clone());
 
         for (ts_idx, ts) in req.timeseries.iter().enumerate() {
             let name_sym = self.validate_and_prepare_labels(ts_idx, &ts.labels_refs, symbols)?;
@@ -264,47 +244,31 @@ impl Rw2Decoder {
                 continue;
             }
 
-            let series_id = hash_sorted_labels(self.label_pairs.iter().map(|&(k_sym, v_sym)| {
-                (
-                    symbols[k_sym as usize].as_str(),
-                    symbols[v_sym as usize].as_str(),
-                )
-            }));
-
-            self.promoted_scratch.clear();
-            overflow_scratch.clear();
-            for &(k_sym, v_sym) in &self.label_pairs {
-                let key = symbols[k_sym as usize].as_str();
-                if key == METRIC_NAME_COLUMN {
-                    continue;
-                }
-                if let Some(col_idx) = builder.resolve_label_column(key) {
-                    self.promoted_scratch.push((col_idx, v_sym));
-                } else {
-                    overflow_scratch.push((key, symbols[v_sym as usize].as_str()));
-                }
-            }
-
-            for sample in &ts.samples {
-                builder.append_sample(
-                    name_sym,
-                    series_id,
-                    sample.timestamp,
-                    sample.value,
-                    &self.promoted_scratch,
-                    &overflow_scratch,
-                )?;
-                stats.written_samples += 1;
-            }
+            let name = symbols[name_sym as usize].as_str();
+            builder.push_series(
+                name,
+                self.label_pairs.iter().map(|&(k_sym, v_sym)| {
+                    (
+                        symbols[k_sym as usize].as_str(),
+                        symbols[v_sym as usize].as_str(),
+                    )
+                }),
+                ts.samples.iter().map(|s| Sample::new(s.timestamp, s.value)),
+            )?;
+            stats.written_samples += ts.samples.len() as u64;
         }
 
-        let batch = builder.finish(symbol_values)?;
-        Ok(IngestBatch { batch, stats })
+        let built = builder.finish()?;
+        Ok(IngestBatch {
+            batch: built.batch,
+            meta: built.meta,
+            stats,
+        })
     }
 
     /// Validates `labels_refs`, checks for duplicate label names and missing `__name__`,
-    /// strips configured HA replica labels and empty values, and leaves canonical sorted
-    /// `(key_sym, val_sym)` pairs in `self.label_pairs`.
+    /// strips configured HA replica labels and empty values, and leaves canonical
+    /// `(key_sym, val_sym)` pairs (excluding `__name__`) in `self.label_pairs`.
     fn validate_and_prepare_labels(
         &mut self,
         ts_idx: usize,
@@ -319,15 +283,13 @@ impl Rw2Decoder {
             )));
         }
         let sym_len = symbols.len();
-        let replica_labels = self.config.ingest.replica_labels();
 
         self.label_pairs.clear();
-        let mut raw_pairs_sorted = true;
         let mut prev_raw_key: Option<&str> = None;
         let mut name_sym: Option<u32> = None;
 
-        // First validate all symbol indices, empty label names, and detect duplicates even
-        // on stripped replica/empty labels.
+        // Validate all symbol indices, empty label names, and detect duplicates even on stripped
+        // replica/empty labels.
         let mut seen_all_sorted = true;
         for &[k_sym, v_sym] in pairs {
             let k_idx = k_sym as usize;
@@ -352,7 +314,6 @@ impl Rw2Decoder {
                         )));
                     }
                     std::cmp::Ordering::Less => {
-                        raw_pairs_sorted = false;
                         seen_all_sorted = false;
                     }
                     std::cmp::Ordering::Greater => {}
@@ -360,16 +321,17 @@ impl Rw2Decoder {
             }
             prev_raw_key = Some(key);
 
-            if key == METRIC_NAME_COLUMN {
+            if key == COL_NAME {
                 if val.is_empty() {
                     return Err(IngestError::InvalidRequest(format!(
-                        "timeseries[{ts_idx}] has empty {METRIC_NAME_COLUMN} value"
+                        "timeseries[{ts_idx}] has empty {COL_NAME} value"
                     )));
                 }
                 name_sym = Some(v_sym);
+                continue;
             }
 
-            if !val.is_empty() && !is_replica_label(replica_labels, key) {
+            if !val.is_empty() && !self.config.ingest.is_replica_label(key) {
                 self.label_pairs.push((k_sym, v_sym));
             }
         }
@@ -390,14 +352,10 @@ impl Rw2Decoder {
                 }
             }
         }
-        if !raw_pairs_sorted {
-            self.label_pairs
-                .sort_unstable_by(|a, b| symbols[a.0 as usize].cmp(&symbols[b.0 as usize]));
-        }
 
         name_sym.ok_or_else(|| {
             IngestError::InvalidRequest(format!(
-                "timeseries[{ts_idx}] is missing required {METRIC_NAME_COLUMN} label"
+                "timeseries[{ts_idx}] is missing required {COL_NAME} label"
             ))
         })
     }
@@ -405,19 +363,62 @@ impl Rw2Decoder {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use arrow_array::Array;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::UInt32Type;
-    use arrow_array::{Array, MapArray, StringViewArray};
+    use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
+    use parquet_variant::Variant;
+    use parquet_variant_compute::VariantArray;
+    use prometheus_schema::{STALE_NAN, hot_variant_schema, is_stale_nan, validate_schema};
 
     use super::*;
     use crate::decompress::RW2_CONTENT_TYPE;
-    use crate::schema::{EXTRA_LABELS_COLUMN, STALE_NAN, is_stale_nan, label_column_name};
 
     fn make_req(symbols: &[&str], timeseries: Vec<write_v2::TimeSeries>) -> write_v2::Request {
         write_v2::Request {
             symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
             timeseries,
         }
+    }
+
+    fn decode_row_labels(
+        batch: &arrow_array::RecordBatch,
+        hot_labels: &[String],
+        row: usize,
+    ) -> BTreeMap<String, String> {
+        let va = VariantArray::try_new(batch.column(4).as_ref()).unwrap();
+        let metadata = va.metadata_column().as_binary_view();
+        let residual_val = va.value_column().as_binary_view();
+        let mut labels = BTreeMap::new();
+        if let Some(typed) = va.typed_value_column() {
+            let typed_struct = typed.as_struct();
+            if !typed_struct.is_null(row) {
+                for key in hot_labels {
+                    let hot_struct = typed_struct.column_by_name(key).unwrap().as_struct();
+                    let sv = hot_struct
+                        .column_by_name("typed_value")
+                        .unwrap()
+                        .as_string_view();
+                    if !hot_struct.is_null(row) && !sv.is_null(row) && !sv.value(row).is_empty() {
+                        labels.insert(key.clone(), sv.value(row).to_owned());
+                    }
+                }
+            }
+        }
+        if !residual_val.is_null(row) {
+            let v = Variant::try_new(metadata.value(row), residual_val.value(row)).unwrap();
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj.iter() {
+                    if let Some(s) = val.as_string()
+                        && !s.is_empty()
+                    {
+                        labels.insert(k.to_owned(), s.to_owned());
+                    }
+                }
+            }
+        }
+        labels
     }
 
     #[test]
@@ -429,13 +430,15 @@ mod tests {
                 "http_requests_total",
                 "job",
                 "api",
+                "handler",
+                "/query",
                 "replica",
                 "a",
                 "b",
             ],
             vec![
                 write_v2::TimeSeries {
-                    labels_refs: vec![1, 2, 3, 4, 5, 6],
+                    labels_refs: vec![1, 2, 3, 4, 5, 6, 7, 8],
                     samples: vec![
                         write_v2::Sample {
                             value: 10.0,
@@ -452,7 +455,7 @@ mod tests {
                 },
                 write_v2::TimeSeries {
                     // Unsorted labels + different HA replica -> must match series_id.
-                    labels_refs: vec![5, 7, 3, 4, 1, 2],
+                    labels_refs: vec![7, 9, 5, 6, 3, 4, 1, 2],
                     samples: vec![write_v2::Sample {
                         value: 10.0,
                         timestamp: 1_000,
@@ -466,97 +469,55 @@ mod tests {
         let raw = req.encode_to_vec();
         let compressed = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
 
-        let cfg = Rw2Config::default()
-            .with_ingest(IngestConfig::default().with_replica_labels(["replica"]));
+        let ingest_cfg = IngestConfig::default()
+            .with_replica_labels(["replica"])
+            .unwrap();
+        let cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
         let mut decoder = Rw2Decoder::new(cfg);
         let out = decoder
             .decode_http(RW2_CONTENT_TYPE, ["snappy"], &compressed)
             .unwrap();
 
         assert_eq!(out.stats.written_samples, 3);
-        assert_eq!(out.batch.num_rows(), 3);
-        // Replica column must be stripped; only `lbl_job` remains alongside 5 system columns.
-        assert_eq!(out.batch.num_columns(), 6);
-        assert!(
-            out.batch
-                .column_by_name(&label_column_name("replica"))
-                .is_none()
-        );
+        assert_eq!(out.batch.num_rows(), 2);
+        assert_eq!(out.batch.schema(), hot_variant_schema(&ingest_cfg.schema));
+        let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
 
-        let ids = out
-            .batch
-            .column(1)
-            .as_primitive::<arrow_array::types::UInt64Type>();
+        let names = out.batch.column(0).as_string_view();
+        assert_eq!(names.value(0), "http_requests_total");
+        assert_eq!(names.value(1), "http_requests_total");
+
+        let ids = out.batch.column(1).as_primitive::<UInt64Type>();
         assert_eq!(ids.value(0), ids.value(1));
-        assert_eq!(ids.value(0), ids.value(2));
 
-        let vals = out
-            .batch
-            .column(3)
-            .as_primitive::<arrow_array::types::Float64Type>();
-        assert_eq!(vals.value(0), 10.0);
-        assert!(is_stale_nan(vals.value(1)));
-        assert_eq!(vals.value(2), 10.0);
+        // Replica label must be stripped; hot `job` and residual `handler` survive.
+        let expected_labels = BTreeMap::from([
+            ("handler".to_owned(), "/query".to_owned()),
+            ("job".to_owned(), "api".to_owned()),
+        ]);
+        assert_eq!(decode_row_labels(&out.batch, &hot, 0), expected_labels);
+        assert_eq!(decode_row_labels(&out.batch, &hot, 1), expected_labels);
 
-        let hist = out.batch.column(4);
-        assert_eq!(hist.null_count(), 3);
-
-        // Verify __name__ and lbl_job share the exact symbol dictionary values.
-        let name_dict = out.batch.column(0).as_dictionary::<UInt32Type>();
-        let job_dict = out
-            .batch
-            .column_by_name(&label_column_name("job"))
-            .unwrap()
-            .as_dictionary::<UInt32Type>();
-        let name_vals = name_dict
-            .values()
-            .as_any()
-            .downcast_ref::<StringViewArray>()
-            .unwrap();
-        assert_eq!(
-            name_vals.value(name_dict.keys().value(0) as usize),
-            "http_requests_total"
+        let samples = out.batch.column(5).as_list::<i32>();
+        let inner = samples.values().as_struct();
+        let ts = inner.column(0).as_primitive::<TimestampMillisecondType>();
+        let vals = inner.column(1).as_primitive::<Float64Type>();
+        let offs = samples.value_offsets();
+        let mut all_pts: Vec<(i64, u64)> = Vec::new();
+        for r in 0..out.batch.num_rows() {
+            for i in (offs[r] as usize)..(offs[r + 1] as usize) {
+                all_pts.push((ts.value(i), vals.value(i).to_bits()));
+            }
+        }
+        assert_eq!(all_pts.len(), 3);
+        assert!(
+            all_pts
+                .iter()
+                .any(|&(t, bits)| t == 2_000 && is_stale_nan(f64::from_bits(bits)))
         );
-        assert!(Arc::ptr_eq(name_dict.values(), job_dict.values()));
-    }
 
-    #[test]
-    fn spills_labels_beyond_max_label_columns_into_extra_map() {
-        let req = make_req(
-            &["", "__name__", "m", "a", "1", "b", "2", "c", "3"],
-            vec![write_v2::TimeSeries {
-                labels_refs: vec![1, 2, 3, 4, 5, 6, 7, 8],
-                samples: vec![write_v2::Sample {
-                    value: 1.0,
-                    timestamp: 100,
-                    start_timestamp: 0,
-                }],
-                ..Default::default()
-            }],
-        );
-        let cfg =
-            Rw2Config::default().with_ingest(IngestConfig::default().with_max_label_columns(2));
-        let mut decoder = Rw2Decoder::new(cfg);
-        let out = decoder.decode_request(&req).unwrap();
-
-        assert!(out.batch.column_by_name(&label_column_name("a")).is_some());
-        assert!(out.batch.column_by_name(&label_column_name("b")).is_some());
-        assert!(out.batch.column_by_name(&label_column_name("c")).is_none());
-
-        let extra = out
-            .batch
-            .column_by_name(EXTRA_LABELS_COLUMN)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<MapArray>()
-            .unwrap();
-        assert_eq!(extra.len(), 1);
-        assert_eq!(extra.value_length(0), 1);
-        let entry = extra.value(0);
-        let keys = entry.column(0).as_string::<i32>();
-        let vals = entry.column(1).as_string::<i32>();
-        assert_eq!(keys.value(0), "c");
-        assert_eq!(vals.value(0), "3");
+        let hist = out.batch.column(6);
+        assert_eq!(hist.logical_null_count(), 2);
     }
 
     #[test]

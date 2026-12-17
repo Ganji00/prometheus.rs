@@ -17,14 +17,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use arrow_array::Array;
-use arrow_array::StringViewArray;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt32Type, UInt64Type};
+use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
+use parquet_variant::Variant;
+use parquet_variant_compute::VariantArray;
 use prometheus_ingest::{
     Compression, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS, HEADER_WRITTEN_SAMPLES,
-    IngestConfig, LABEL_COLUMN_PREFIX, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
-    is_stale_nan,
+    IngestConfig, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder, Rw2ResponseHeaders, is_stale_nan,
 };
+use prometheus_schema::{hot_variant_schema, validate_schema};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -48,7 +49,21 @@ fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ingest/rw2")
 }
 
-fn assert_matches_expected(out: &prometheus_ingest::IngestBatch, expected: &ExpectedFixture) {
+#[derive(Debug, PartialEq, Eq)]
+struct FlattenedRow {
+    name: String,
+    series_id: u64,
+    timestamp_ms: i64,
+    value_bits: u64,
+    stale_nan: bool,
+    labels: BTreeMap<String, String>,
+}
+
+fn assert_matches_expected(
+    out: &prometheus_ingest::IngestBatch,
+    expected: &ExpectedFixture,
+    cfg: &IngestConfig,
+) {
     assert_eq!(out.stats.written_samples, expected.written_samples);
     assert_eq!(out.stats.skipped_histograms, expected.skipped_histograms);
     assert_eq!(out.stats.skipped_exemplars, expected.skipped_exemplars);
@@ -64,71 +79,114 @@ fn assert_matches_expected(out: &prometheus_ingest::IngestBatch, expected: &Expe
     );
 
     let batch = &out.batch;
-    assert_eq!(batch.num_rows(), expected.rows.len());
+    assert_eq!(batch.schema(), hot_variant_schema(&cfg.schema));
+    let hot_labels = validate_schema(batch.schema().as_ref()).unwrap();
 
-    let names = batch.column(0).as_dictionary::<UInt32Type>();
-    let name_vals = names
-        .values()
-        .as_any()
-        .downcast_ref::<StringViewArray>()
-        .unwrap();
+    let names = batch.column(0).as_string_view();
     let series_ids = batch.column(1).as_primitive::<UInt64Type>();
-    let timestamps = batch.column(2).as_primitive::<TimestampMillisecondType>();
-    let values = batch.column(3).as_primitive::<Float64Type>();
-    let histograms = batch.column(4);
-    assert_eq!(histograms.null_count(), batch.num_rows());
+    let va = VariantArray::try_new(batch.column(4).as_ref()).unwrap();
+    let metadata = va.metadata_column().as_binary_view();
+    let residual_val = va.value_column().as_binary_view();
+    let typed_struct = va.typed_value_column().map(|t| t.as_struct());
+    let samples = batch.column(5).as_list::<i32>();
+    let inner = samples.values().as_struct();
+    let timestamps = inner.column(0).as_primitive::<TimestampMillisecondType>();
+    let values = inner.column(1).as_primitive::<Float64Type>();
+    let offsets = samples.value_offsets();
+    let histograms = batch.column(6);
+    assert_eq!(histograms.logical_null_count(), batch.num_rows());
 
-    // Rows 0..=3 are the exact same canonical series from HA replicas `ha-a` and `ha-b`.
-    assert_eq!(series_ids.value(0), series_ids.value(1));
-    assert_eq!(series_ids.value(0), series_ids.value(2));
-    assert_eq!(series_ids.value(0), series_ids.value(3));
-    // Rows 4..=5 are a distinct UTF-8 metric series.
-    assert_ne!(series_ids.value(0), series_ids.value(4));
-    assert_eq!(series_ids.value(4), series_ids.value(5));
-
-    // Collect promoted `lbl_*` columns for row-by-row label comparison.
-    let mut label_cols = Vec::new();
-    for (idx, field) in batch.schema().fields().iter().enumerate() {
-        if let Some(key) = field.name().strip_prefix(LABEL_COLUMN_PREFIX) {
-            let dict = batch.column(idx).as_dictionary::<UInt32Type>();
-            let vals = dict
-                .values()
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .unwrap();
-            label_cols.push((key.to_owned(), dict, vals));
-        }
-    }
-
-    for (row_idx, exp) in expected.rows.iter().enumerate() {
-        let actual_name = name_vals.value(names.keys().value(row_idx) as usize);
-        assert_eq!(actual_name, exp.name, "row {row_idx} name");
-        assert_eq!(
-            timestamps.value(row_idx),
-            exp.timestamp_ms,
-            "row {row_idx} timestamp"
-        );
-        let actual_val = values.value(row_idx);
-        assert_eq!(
-            actual_val.to_bits(),
-            exp.value_bits,
-            "row {row_idx} value bits"
-        );
-        assert_eq!(
-            is_stale_nan(actual_val),
-            exp.stale_nan,
-            "row {row_idx} stale_nan"
-        );
-
-        let mut actual_labels = BTreeMap::new();
-        for (key, dict, vals) in &label_cols {
-            if dict.is_valid(row_idx) {
-                let v = vals.value(dict.keys().value(row_idx) as usize);
-                actual_labels.insert(key.clone(), v.to_owned());
+    let mut actual_rows = Vec::new();
+    for row_idx in 0..batch.num_rows() {
+        let mut labels = BTreeMap::new();
+        if let Some(typed) = typed_struct
+            && !typed.is_null(row_idx)
+        {
+            for key in &hot_labels {
+                let hot_struct = typed.column_by_name(key).unwrap().as_struct();
+                let sv = hot_struct
+                    .column_by_name("typed_value")
+                    .unwrap()
+                    .as_string_view();
+                if !hot_struct.is_null(row_idx)
+                    && !sv.is_null(row_idx)
+                    && !sv.value(row_idx).is_empty()
+                {
+                    labels.insert(key.clone(), sv.value(row_idx).to_owned());
+                }
             }
         }
-        assert_eq!(actual_labels, exp.labels, "row {row_idx} labels");
+        if !residual_val.is_null(row_idx) {
+            let v = Variant::try_new(metadata.value(row_idx), residual_val.value(row_idx)).unwrap();
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj.iter() {
+                    if let Some(s) = val.as_string()
+                        && !s.is_empty()
+                    {
+                        labels.insert(k.to_owned(), s.to_owned());
+                    }
+                }
+            }
+        }
+
+        let start = offsets[row_idx] as usize;
+        let end = offsets[row_idx + 1] as usize;
+        for i in start..end {
+            let val = values.value(i);
+            actual_rows.push(FlattenedRow {
+                name: names.value(row_idx).to_owned(),
+                series_id: series_ids.value(row_idx),
+                timestamp_ms: timestamps.value(i),
+                value_bits: val.to_bits(),
+                stale_nan: is_stale_nan(val),
+                labels: labels.clone(),
+            });
+        }
     }
+
+    assert_eq!(actual_rows.len(), expected.rows.len());
+
+    // Canonical sort order places the 4 HA-deduped `http_requests_total` rows first (same
+    // `series_id`), followed by the 2 UTF-8 metric rows (distinct `series_id`).
+    let mut exp_sorted: Vec<&ExpectedRow> = expected.rows.iter().collect();
+    exp_sorted.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
+            .then_with(|| a.value_bits.cmp(&b.value_bits))
+    });
+    actual_rows.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
+            .then_with(|| a.value_bits.cmp(&b.value_bits))
+    });
+
+    for (idx, (act, exp)) in actual_rows.iter().zip(&exp_sorted).enumerate() {
+        assert_eq!(act.name, exp.name, "row {idx} name");
+        assert_eq!(act.timestamp_ms, exp.timestamp_ms, "row {idx} timestamp");
+        assert_eq!(act.value_bits, exp.value_bits, "row {idx} value bits");
+        assert_eq!(act.stale_nan, exp.stale_nan, "row {idx} stale_nan");
+        assert_eq!(act.labels, exp.labels, "row {idx} labels");
+    }
+
+    // Verify all 4 HA-replica rows share one series_id and differ from the UTF-8 series.
+    let http_ids: Vec<u64> = actual_rows
+        .iter()
+        .filter(|r| r.name == "http_requests_total")
+        .map(|r| r.series_id)
+        .collect();
+    assert_eq!(http_ids.len(), 4);
+    assert!(http_ids.iter().all(|&id| id == http_ids[0]));
+
+    let utf8_ids: Vec<u64> = actual_rows
+        .iter()
+        .filter(|r| r.name != "http_requests_total")
+        .map(|r| r.series_id)
+        .collect();
+    assert_eq!(utf8_ids.len(), 2);
+    assert_eq!(utf8_ids[0], utf8_ids[1]);
+    assert_ne!(http_ids[0], utf8_ids[0]);
 }
 
 #[test]
@@ -139,20 +197,22 @@ fn decodes_go_rw2_fixtures_snappy_and_zstd() {
     let snappy_bytes = std::fs::read(dir.join("basic.snappy.bin")).unwrap();
     let zstd_bytes = std::fs::read(dir.join("basic.zstd.bin")).unwrap();
 
-    let cfg =
-        Rw2Config::default().with_ingest(IngestConfig::default().with_replica_labels(["replica"]));
+    let ingest_cfg = IngestConfig::default()
+        .with_replica_labels(["replica"])
+        .unwrap();
+    let cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
     let mut decoder = Rw2Decoder::new(cfg);
 
     let snappy_out = decoder
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &snappy_bytes)
         .unwrap();
-    assert_matches_expected(&snappy_out, &expected);
+    assert_matches_expected(&snappy_out, &expected, &ingest_cfg);
 
     // Reuse the same decoder instance for zstd to verify scratch buffer resets cleanly.
     let zstd_out = decoder
         .decode_http(RW2_CONTENT_TYPE, ["zstd"], &zstd_bytes)
         .unwrap();
-    assert_matches_expected(&zstd_out, &expected);
+    assert_matches_expected(&zstd_out, &expected, &ingest_cfg);
 }
 
 #[test]
@@ -180,13 +240,15 @@ fn zstd_enforces_decoded_size_limit_and_handles_multiframe() {
         ruzstd::encoding::CompressionLevel::Fastest,
     ));
 
-    let cfg =
-        Rw2Config::default().with_ingest(IngestConfig::default().with_replica_labels(["replica"]));
+    let ingest_cfg = IngestConfig::default()
+        .with_replica_labels(["replica"])
+        .unwrap();
+    let cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
     let mut decoder = Rw2Decoder::new(cfg);
     let expected: ExpectedFixture =
         serde_json::from_slice(&std::fs::read(dir.join("expected.json")).unwrap()).unwrap();
     let out = decoder
         .decode_compressed(Compression::Zstd, &multiframe)
         .unwrap();
-    assert_matches_expected(&out, &expected);
+    assert_matches_expected(&out, &expected, &ingest_cfg);
 }

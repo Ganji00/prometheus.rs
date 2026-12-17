@@ -127,8 +127,11 @@ fn main() {
                 "Rw2Decode/encoding={enc_name}/series={num_series}/samples_per_series={samples_per_series}"
             );
             suite = suite.bench(&bench_name, move |b| {
-                let cfg = Rw2Config::default()
-                    .with_ingest(IngestConfig::default().with_replica_labels(["replica"]));
+                let cfg = Rw2Config::default().with_ingest(
+                    IngestConfig::default()
+                        .with_replica_labels(["replica"])
+                        .unwrap(),
+                );
                 let mut decoder = Rw2Decoder::new(cfg);
                 b.set_bytes(payload.len() as u64);
                 b.report_allocs();
