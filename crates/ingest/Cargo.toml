@@ -14,5 +14,12 @@ workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-schema.workspace = true
+prost.workspace = true
+ruzstd.workspace = true
+snap.workspace = true
 thiserror.workspace = true
 xxhash-rust.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protox.workspace = true

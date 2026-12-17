@@ -1,0 +1,286 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! HTTP framing validation and bounded decompression for Remote Write 2.0 payloads.
+
+use std::io::Read;
+
+use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
+
+use crate::error::IngestError;
+
+/// Canonical `Content-Type` header value for Prometheus Remote Write 2.0 requests.
+pub const RW2_CONTENT_TYPE: &str = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
+/// `Accept-Encoding` header value advertised on 415 responses for Remote Write 2.0.
+pub const RW2_ACCEPT_ENCODING: &str = "snappy, zstd";
+/// Default upper bound for compressed and decompressed Remote Write 2.0 request bodies (32 MiB),
+/// matching Go Prometheus `maxRemoteWriteDecodedSize`.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Default upper bound for zstd decoder window allocations (8 MiB), matching Go Prometheus
+/// `rwZstdMaxWindowSize` per RFC 8878 / RFC 9659.
+pub const DEFAULT_MAX_ZSTD_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Supported compression codings for Remote Write 2.0 request bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    /// Raw Snappy block compression (`Content-Encoding: snappy`).
+    Snappy,
+    /// Zstandard frame compression without dictionaries (`Content-Encoding: zstd`).
+    Zstd,
+}
+
+/// Validates a Remote Write 2.0 `Content-Type` header.
+///
+/// Accepts `application/x-protobuf` (ASCII case-insensitive) with a `proto` parameter equal to
+/// `io.prometheus.write.v2.Request` (optionally quoted).
+pub fn parse_rw2_content_type(header: &str) -> Result<(), IngestError> {
+    let mut parts = header.split(';');
+    let media_type = parts.next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("application/x-protobuf") {
+        return Err(IngestError::UnsupportedContentType(header.to_owned()));
+    }
+
+    let mut proto_param: Option<&str> = None;
+    for param in parts {
+        let param = param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        let Some((key, raw_val)) = param.split_once('=') else {
+            return Err(IngestError::UnsupportedContentType(header.to_owned()));
+        };
+        if key.trim().eq_ignore_ascii_case("proto") {
+            let val = raw_val.trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(val);
+            proto_param = Some(unquoted);
+        }
+    }
+
+    match proto_param {
+        Some("io.prometheus.write.v2.Request") => Ok(()),
+        _ => Err(IngestError::UnsupportedContentType(header.to_owned())),
+    }
+}
+
+/// Parses HTTP `Content-Encoding` header values into a single [`Compression`] token.
+///
+/// Mirrors Prometheus Go `storage/remote/write_handler.go`: defaults to [`Compression::Snappy`]
+/// when the header is absent or a single empty string, rejects multiple or non-ASCII tokens, and
+/// matches `snappy` or `zstd` case-insensitively.
+pub fn parse_content_encoding<'a, I>(values: I) -> Result<Compression, IngestError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut iter = values.into_iter();
+    let Some(first_header) = iter.next() else {
+        return Ok(Compression::Snappy);
+    };
+    let second_header = iter.next();
+    if second_header.is_none() && first_header.is_empty() {
+        return Ok(Compression::Snappy);
+    }
+
+    let mut token: Option<&str> = None;
+    for header in std::iter::once(first_header)
+        .chain(second_header)
+        .chain(iter)
+    {
+        for part in header.split(',') {
+            let enc = part.trim_matches(|c| c == ' ' || c == '\t');
+            if enc.is_empty() {
+                continue;
+            }
+            if let Some(prev) = token {
+                return Err(IngestError::UnsupportedContentEncoding(format!(
+                    "{prev}, {enc}"
+                )));
+            }
+            token = Some(enc);
+        }
+    }
+
+    let Some(enc) = token else {
+        return Err(IngestError::UnsupportedContentEncoding("empty".to_owned()));
+    };
+    if !enc.is_ascii() {
+        return Err(IngestError::UnsupportedContentEncoding(enc.to_owned()));
+    }
+
+    if enc.eq_ignore_ascii_case("snappy") {
+        Ok(Compression::Snappy)
+    } else if enc.eq_ignore_ascii_case("zstd") {
+        Ok(Compression::Zstd)
+    } else {
+        Err(IngestError::UnsupportedContentEncoding(enc.to_owned()))
+    }
+}
+
+/// Reusable bounded decompressor for Snappy and Zstandard Remote Write payloads.
+///
+/// Retains the output scratch buffer and `ruzstd` frame state across calls so steady-state
+/// request decoding avoids repeated large buffer allocations.
+pub(crate) struct Decompressor {
+    snap: snap::raw::Decoder,
+    zstd: FrameDecoder,
+    buf: Vec<u8>,
+}
+
+impl Default for Decompressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Decompressor {
+    /// Creates a new decompressor with empty reusable buffers.
+    pub(crate) fn new() -> Self {
+        Self {
+            snap: snap::raw::Decoder::new(),
+            zstd: FrameDecoder::new(),
+            buf: Vec::new(),
+        }
+    }
+
+    /// Decompresses `compressed` into the internal reusable buffer, enforcing compressed,
+    /// decompressed, and zstd window size limits before allocating.
+    pub(crate) fn decompress(
+        &mut self,
+        encoding: Compression,
+        compressed: &[u8],
+        max_compressed_bytes: usize,
+        max_decoded_bytes: usize,
+        max_zstd_window_bytes: u64,
+    ) -> Result<&[u8], IngestError> {
+        if compressed.len() > max_compressed_bytes {
+            return Err(IngestError::PayloadTooLarge {
+                limit: max_compressed_bytes,
+            });
+        }
+
+        self.buf.clear();
+        match encoding {
+            Compression::Snappy => {
+                let decoded_len = snap::raw::decompress_len(compressed)
+                    .map_err(|e| IngestError::Decompress(format!("invalid snappy header: {e}")))?;
+                if decoded_len > max_decoded_bytes {
+                    return Err(IngestError::PayloadTooLarge {
+                        limit: max_decoded_bytes,
+                    });
+                }
+                self.buf.resize(decoded_len, 0);
+                let actual = self
+                    .snap
+                    .decompress(compressed, &mut self.buf)
+                    .map_err(|e| IngestError::Decompress(format!("snappy decode: {e}")))?;
+                self.buf.truncate(actual);
+            }
+            Compression::Zstd => {
+                if compressed.is_empty() {
+                    return Err(IngestError::Decompress("empty zstd payload".to_owned()));
+                }
+                self.zstd.set_max_window_size(max_zstd_window_bytes);
+                let mut cursor = compressed;
+                // Support both single-frame and concatenated multi-frame zstd streams.
+                while !cursor.is_empty() {
+                    let mut stream =
+                        StreamingDecoder::new_with_decoder(&mut cursor, &mut self.zstd)
+                            .map_err(|e| IngestError::Decompress(format!("zstd header: {e}")))?;
+                    let remaining_budget = max_decoded_bytes
+                        .saturating_sub(self.buf.len())
+                        .saturating_add(1);
+                    let mut limited = (&mut stream).take(remaining_budget as u64);
+                    limited
+                        .read_to_end(&mut self.buf)
+                        .map_err(|e| IngestError::Decompress(format!("zstd decode: {e}")))?;
+                    if self.buf.len() > max_decoded_bytes {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: max_decoded_bytes,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(&self.buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_type_validation() {
+        assert!(parse_rw2_content_type(RW2_CONTENT_TYPE).is_ok());
+        assert!(
+            parse_rw2_content_type(
+                "APPLICATION/X-PROTOBUF; proto=\"io.prometheus.write.v2.Request\""
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_rw2_content_type("application/x-protobuf;proto=prometheus.WriteRequest").is_err()
+        );
+        assert!(parse_rw2_content_type("application/json").is_err());
+        assert!(parse_rw2_content_type("application/x-protobuf").is_err());
+    }
+
+    #[test]
+    fn content_encoding_validation() {
+        assert_eq!(parse_content_encoding([]).unwrap(), Compression::Snappy);
+        assert_eq!(parse_content_encoding([""]).unwrap(), Compression::Snappy);
+        assert_eq!(
+            parse_content_encoding(["SNAPPY"]).unwrap(),
+            Compression::Snappy
+        );
+        assert_eq!(
+            parse_content_encoding(["  zstd\t"]).unwrap(),
+            Compression::Zstd
+        );
+        assert!(parse_content_encoding(["snappy, zstd"]).is_err());
+        assert!(parse_content_encoding(["gzip"]).is_err());
+        assert!(parse_content_encoding([" , "]).is_err());
+        assert!(parse_content_encoding(["snappÿ"]).is_err());
+    }
+
+    #[test]
+    fn snappy_enforces_size_limits() {
+        let payload = vec![b'a'; 1024];
+        let compressed = snap::raw::Encoder::new().compress_vec(&payload).unwrap();
+
+        let mut dec = Decompressor::new();
+        let err = dec
+            .decompress(
+                Compression::Snappy,
+                &compressed,
+                DEFAULT_MAX_BODY_BYTES,
+                512,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert_eq!(err.http_status_code(), 413);
+
+        let out = dec
+            .decompress(
+                Compression::Snappy,
+                &compressed,
+                DEFAULT_MAX_BODY_BYTES,
+                1024,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap();
+        assert_eq!(out, payload.as_slice());
+    }
+}
