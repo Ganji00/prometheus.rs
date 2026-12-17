@@ -11,7 +11,7 @@ Each row holds one chronological sample chunk for a single time series:
 | Column | Arrow type | Notes |
 | :--- | :--- | :--- |
 | `__name__` | `Utf8View` (non-null) | Metric name. |
-| `series_id` | `UInt64` (non-null) | Canonical XXH3-64 hash of sorted labels excluding HA replica labels. |
+| `series_id` | `UInt64` (non-null) | Canonical XXH3-64 hash of sorted non-empty labels. |
 | `min_ts` | `Timestamp(Millisecond, None)` (non-null) | First sample timestamp in the chunk. |
 | `max_ts` | `Timestamp(Millisecond, None)` (non-null) | Last sample timestamp in the chunk. |
 | `labels` | `ParquetVariant` (`arrow.parquet.variant`) | Shredded strictly on configured sorted hot labels; remaining labels stay in the residual Variant binary blob. |

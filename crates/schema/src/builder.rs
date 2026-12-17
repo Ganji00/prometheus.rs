@@ -69,7 +69,7 @@ struct PendingChunk {
     series_id: u64,
     /// Values aligned with `config.hot_labels()` (empty string when absent).
     hot_values: Vec<String>,
-    /// All non-empty labels (excluding `__name__` and HA replica labels), sorted by key.
+    /// All non-empty labels (excluding `__name__`), sorted by key.
     all_labels: Vec<(String, String)>,
     min_ts: i64,
     max_ts: i64,
@@ -102,10 +102,9 @@ impl ChunkBatchBuilder {
     /// Adds a series with its label set and samples.
     ///
     /// Samples are sorted by ascending timestamp and deduplicated (last sample wins on equal
-    /// timestamps). HA replica labels configured in [`SchemaConfig::ha_replica_labels`] and empty
-    /// label values are stripped before hashing `series_id` and encoding `labels`. If
-    /// [`SchemaConfig::max_samples_per_chunk`] is set, the series is split into chronological chunks
-    /// of at most that size.
+    /// timestamps). Empty label values are stripped before hashing `series_id` and encoding
+    /// `labels`. If [`SchemaConfig::max_samples_per_chunk`] is set, the series is split into
+    /// chronological chunks of at most that size.
     pub fn push_series<'a, L, S>(&mut self, name: &str, labels: L, samples: S) -> Result<()>
     where
         L: IntoIterator<Item = (&'a str, &'a str)>,
@@ -146,7 +145,7 @@ impl ChunkBatchBuilder {
 
         let mut canonical_labels: BTreeMap<String, String> = BTreeMap::new();
         for (k, v) in labels {
-            if k.is_empty() || k == COL_NAME || self.config.is_ha_replica_label(k) {
+            if k.is_empty() || k == COL_NAME {
                 continue;
             }
             if v.is_empty() {
@@ -161,7 +160,6 @@ impl ChunkBatchBuilder {
             canonical_labels
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str())),
-            self.config.ha_replica_labels(),
         );
 
         let hot_values: Vec<String> = self

@@ -26,7 +26,7 @@ mod series_id;
 mod stale;
 
 pub use builder::{BuiltBatch, ChunkBatchBuilder, Sample};
-pub use config::{DEFAULT_HA_REPLICA_LABELS, DEFAULT_HOT_LABELS, SchemaConfig};
+pub use config::{DEFAULT_HOT_LABELS, SchemaConfig};
 pub use meta::{ColumnBounds, FileMeta};
 pub use schema::{
     ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS,

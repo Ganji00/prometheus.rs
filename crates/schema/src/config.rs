@@ -20,17 +20,12 @@ use crate::{COL_NAME, Error, Result};
 /// Default hot labels shredded into typed `Utf8View` columns inside `labels: ParquetVariant`.
 pub const DEFAULT_HOT_LABELS: &[&str] = &["cluster", "instance", "job", "namespace", "pod"];
 
-/// Default HA replica labels stripped before computing canonical `series_id` hashes.
-pub const DEFAULT_HA_REPLICA_LABELS: &[&str] = &["prometheus_replica", "replica"];
-
-/// Controls fixed hot-label shredding, HA replica label stripping, and chunk sizing.
+/// Controls fixed hot-label shredding and chunk sizing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaConfig {
     /// Sorted, deduplicated hot label names shredded into typed `Utf8View` columns and used as
     /// routing sort keys after `__name__`.
     hot_labels: Vec<String>,
-    /// Sorted, deduplicated HA replica label names excluded from `series_id` calculation.
-    ha_replica_labels: Vec<String>,
     /// Optional cap on samples per chunk row. `None` keeps one chunk per series per batch.
     max_samples_per_chunk: Option<usize>,
 }
@@ -39,10 +34,6 @@ impl Default for SchemaConfig {
     fn default() -> Self {
         Self {
             hot_labels: DEFAULT_HOT_LABELS.iter().map(|s| (*s).to_owned()).collect(),
-            ha_replica_labels: DEFAULT_HA_REPLICA_LABELS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
             max_samples_per_chunk: None,
         }
     }
@@ -67,47 +58,10 @@ impl SchemaConfig {
             }
             set.insert(label);
         }
-        let defaults = Self::default();
-        for label in &set {
-            if defaults.is_ha_replica_label(label) {
-                return Err(Error::InvalidConfig(format!(
-                    "label `{label}` cannot be in both hot_labels and ha_replica_labels"
-                )));
-            }
-        }
         Ok(Self {
             hot_labels: set.into_iter().collect(),
-            ..defaults
+            max_samples_per_chunk: None,
         })
-    }
-
-    /// Sets HA replica label names excluded when hashing canonical `series_id` values.
-    pub fn with_ha_replica_labels(
-        mut self,
-        labels: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Result<Self> {
-        let mut set = BTreeSet::new();
-        for label in labels {
-            let label = label.into();
-            if label.is_empty() {
-                return Err(Error::InvalidConfig(
-                    "HA replica label name must not be empty".to_owned(),
-                ));
-            }
-            if label == COL_NAME {
-                return Err(Error::InvalidConfig(
-                    "`__name__` must not be in ha_replica_labels".to_owned(),
-                ));
-            }
-            if self.is_hot_label(&label) {
-                return Err(Error::InvalidConfig(format!(
-                    "label `{label}` cannot be in both hot_labels and ha_replica_labels"
-                )));
-            }
-            set.insert(label);
-        }
-        self.ha_replica_labels = set.into_iter().collect();
-        Ok(self)
     }
 
     /// Caps the number of samples placed in a single chunk row (`None` disables splitting).
@@ -127,12 +81,6 @@ impl SchemaConfig {
         &self.hot_labels
     }
 
-    /// Returns the sorted HA replica label names excluded from `series_id`.
-    #[inline]
-    pub fn ha_replica_labels(&self) -> &[String] {
-        &self.ha_replica_labels
-    }
-
     /// Returns the optional maximum number of samples per chunk row.
     #[inline]
     pub fn max_samples_per_chunk(&self) -> Option<usize> {
@@ -143,14 +91,6 @@ impl SchemaConfig {
     #[inline]
     pub fn is_hot_label(&self, name: &str) -> bool {
         self.hot_labels
-            .binary_search_by(|s| s.as_str().cmp(name))
-            .is_ok()
-    }
-
-    /// Returns `true` if `name` is configured as an HA replica label.
-    #[inline]
-    pub fn is_ha_replica_label(&self, name: &str) -> bool {
-        self.ha_replica_labels
             .binary_search_by(|s| s.as_str().cmp(name))
             .is_ok()
     }
@@ -174,24 +114,7 @@ mod tests {
         assert!(SchemaConfig::new(["__name__"]).is_err());
         assert!(
             SchemaConfig::default()
-                .with_ha_replica_labels([""])
-                .is_err()
-        );
-        assert!(
-            SchemaConfig::default()
-                .with_ha_replica_labels(["__name__"])
-                .is_err()
-        );
-        assert!(
-            SchemaConfig::default()
                 .with_max_samples_per_chunk(Some(0))
-                .is_err()
-        );
-        // Overlapping hot_labels and ha_replica_labels are rejected.
-        assert!(SchemaConfig::new(["replica"]).is_err());
-        assert!(
-            SchemaConfig::default()
-                .with_ha_replica_labels(["namespace"])
                 .is_err()
         );
     }

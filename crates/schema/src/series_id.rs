@@ -25,10 +25,9 @@ const LABEL_SEP: u8 = 0xff;
 /// Labels are canonicalized by:
 /// - Including `__name__ = name` if `name` is non-empty.
 /// - Dropping labels with empty values (equivalent to absent in Prometheus).
-/// - Dropping any label whose key is listed in `ha_replica_labels`.
 /// - Sorting remaining `(key, value)` pairs lexicographically by key (deduplicating identical keys
 ///   by keeping the last occurrence if callers pass unsorted duplicates).
-pub fn compute_series_id<'a, I>(name: &str, labels: I, ha_replica_labels: &[String]) -> u64
+pub fn compute_series_id<'a, I>(name: &str, labels: I) -> u64
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
@@ -39,9 +38,6 @@ where
     for (k, v) in labels {
         if k.is_empty() || k == COL_NAME {
             // Empty keys are invalid; `__name__` is supplied explicitly via `name`.
-            continue;
-        }
-        if ha_replica_labels.iter().any(|r| r == k) {
             continue;
         }
         pairs.push((k, v));
@@ -72,41 +68,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn order_independent_and_strips_ha_and_empty_labels() {
-        let ha = vec!["replica".to_owned()];
+    fn order_independent_and_drops_empty_labels() {
         let id_a = compute_series_id(
             "http_requests_total",
-            [
-                ("pod", "p-1"),
-                ("job", "api"),
-                ("replica", "prom-0"),
-                ("empty", ""),
-            ],
-            &ha,
+            [("pod", "p-1"), ("job", "api"), ("empty", "")],
         );
-        let id_b = compute_series_id(
-            "http_requests_total",
-            [("job", "api"), ("replica", "prom-1"), ("pod", "p-1")],
-            &ha,
-        );
+        let id_b = compute_series_id("http_requests_total", [("job", "api"), ("pod", "p-1")]);
         assert_eq!(id_a, id_b);
     }
 
     #[test]
     fn separator_prevents_boundary_collisions() {
-        let id_a = compute_series_id("m", [("a", "bc")], &[]);
-        let id_b = compute_series_id("m", [("ab", "c")], &[]);
+        let id_a = compute_series_id("m", [("a", "bc")]);
+        let id_b = compute_series_id("m", [("ab", "c")]);
         assert_ne!(id_a, id_b);
     }
 
     #[test]
     fn duplicate_keys_last_write_wins_and_name_in_labels_ignored() {
-        let id_cleared = compute_series_id("m", [("job", "api"), ("job", "")], &[]);
-        let id_absent = compute_series_id("m", [("", "ignored"), ("__name__", "other")], &[]);
+        let id_cleared = compute_series_id("m", [("job", "api"), ("job", "")]);
+        let id_absent = compute_series_id("m", [("", "ignored"), ("__name__", "other")]);
         assert_eq!(id_cleared, id_absent);
 
-        let id_overwritten = compute_series_id("m", [("job", "old"), ("job", "new")], &[]);
-        let id_new = compute_series_id("m", [("job", "new")], &[]);
+        let id_overwritten = compute_series_id("m", [("job", "old"), ("job", "new")]);
+        let id_new = compute_series_id("m", [("job", "new")]);
         assert_eq!(id_overwritten, id_new);
     }
 }
