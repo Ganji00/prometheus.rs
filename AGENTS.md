@@ -42,6 +42,18 @@ toolchain is far newer than the MSRV, so a feature that compiles locally can sti
 - **Monolith priority**: Single-node Prometheus has priority when trade-offs conflict. Core crates under `crates/` and `monolith/` must never depend on `distributed/` crates or cloud object-store SDKs.
 - **Minimize dependencies**: Do not add third-party dependencies unless clearly necessary and justified. Prefer small, focused implementations over pulling in new crates.
 
+## Placeholder code
+
+Mark code that a later change replaces, such as fake data or a stand-in API, with `PLACEHOLDER(#<issue>)`
+followed by what replaces it. The issue tracks the replacement.
+
+```rust
+//! PLACEHOLDER(#123): generated data until a storage-backed `SeriesSource` lands.
+```
+
+Use `//!` when a whole module is a placeholder, and `//` above a single item otherwise. List the
+placeholders in the PR body so reviewers spend their time on the code meant to stay.
+
 ## Test data
 
 Do not edit generated files under `testdata/` by hand once fixtures are added. Regenerate them from the reference Go tooling and keep `testdata/` in sync with CI.
