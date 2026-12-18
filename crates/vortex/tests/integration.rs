@@ -91,7 +91,7 @@ async fn round_trip_local_file_and_disjoint_l0_merge() {
     let session = default_session();
     let cfg = SchemaConfig::default();
 
-    // Shard 1: http metric with rare labels `handler` and `code` + HA replica label.
+    // Shard 1: http metric with rare labels `handler`, `code`, and `replica`.
     let mut b1 = ChunkBatchBuilder::new(cfg.clone());
     b1.push_series(
         "http_requests_total",
@@ -129,6 +129,7 @@ async fn round_trip_local_file_and_disjoint_l0_merge() {
             ("handler".to_owned(), "/api/v1/query".to_owned()),
             ("job".to_owned(), "gateway".to_owned()),
             ("namespace".to_owned(), "prod".to_owned()),
+            ("replica".to_owned(), "prom-0".to_owned()),
         ]
     );
     let _ = tokio::fs::remove_dir_all(path.parent().unwrap()).await;
