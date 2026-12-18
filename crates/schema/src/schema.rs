@@ -13,7 +13,7 @@
 
 //! Canonical Arrow schema definitions and validation for `chunk_hot_variant_v1`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
@@ -43,7 +43,7 @@ pub const SCHEMA_VERSION: &str = "1";
 pub const META_LAYOUT: &str = "prom.layout";
 /// Layout identifier for chunk-per-row fixed hot-label shredded `ParquetVariant`.
 pub const LAYOUT_CHUNK_HOT_VARIANT_V1: &str = "chunk_hot_variant_v1";
-/// Arrow schema metadata key recording the comma-separated sorted hot label names.
+/// Arrow schema metadata key recording the comma-separated hot label names in sort-key order.
 pub const META_HOT_LABELS: &str = "prom.hot_labels";
 
 /// Canonical Arrow extension type name metadata key.
@@ -149,8 +149,8 @@ pub fn hot_variant_schema(config: &SchemaConfig) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(fields, metadata))
 }
 
-/// Validates that `schema` conforms to `chunk_hot_variant_v1` and returns the sorted shredded hot
-/// label names.
+/// Validates that `schema` conforms to `chunk_hot_variant_v1` and returns the shredded hot label
+/// names in schema/sort-key order.
 ///
 /// Extra extension columns beyond the required core columns are permitted so future components can
 /// attach columns such as `tenant_id` without breaking readers.
@@ -248,10 +248,13 @@ pub fn validate_schema(schema: &Schema) -> Result<Vec<String>> {
         }
     }
 
-    if hot_labels.windows(2).any(|w| w[0] >= w[1]) {
-        return Err(Error::InvalidSchema(format!(
-            "shredded hot labels must be strictly sorted and unique, got {hot_labels:?}"
-        )));
+    let mut seen = HashSet::with_capacity(hot_labels.len());
+    for label in &hot_labels {
+        if !seen.insert(label.as_str()) {
+            return Err(Error::InvalidSchema(format!(
+                "shredded hot labels must be unique, got duplicate `{label}` in {hot_labels:?}"
+            )));
+        }
     }
 
     Ok(hot_labels)
@@ -345,10 +348,10 @@ mod tests {
         bad_meta_fields[4] = bad_variant;
         assert!(validate_schema(&Schema::new(bad_meta_fields)).is_err());
 
-        // Invalid shredded hot-label name (`__name__`) and unsorted hot labels.
+        // Invalid shredded hot-label name (`__name__`) and duplicate hot labels.
         for bad_hot in [
             vec!["__name__".to_owned()],
-            vec!["pod".to_owned(), "job".to_owned()],
+            vec!["job".to_owned(), "job".to_owned()],
         ] {
             let mut fields: Vec<Field> =
                 valid.fields().iter().map(|f| f.as_ref().clone()).collect();

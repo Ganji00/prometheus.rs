@@ -72,7 +72,7 @@ pub struct FileMeta {
     pub hot_label_bounds: BTreeMap<String, ColumnBounds>,
     /// Physical layout identifier (for example `chunk_hot_variant_v1`).
     pub layout: String,
-    /// Sorted shredded hot label names stored in the file's `labels` Variant column.
+    /// Shredded hot label names stored in the file's `labels` Variant column (in sort-key order).
     pub hot_labels: Vec<String>,
 }
 
@@ -100,11 +100,7 @@ impl FileMeta {
         if value.is_empty() {
             return true;
         }
-        if self
-            .hot_labels
-            .binary_search_by(|h| h.as_str().cmp(label))
-            .is_err()
-        {
+        if !self.hot_labels.iter().any(|h| h == label) {
             return true;
         }
         self.hot_label_bounds

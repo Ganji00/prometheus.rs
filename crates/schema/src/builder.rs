@@ -499,4 +499,44 @@ mod tests {
             .as_primitive::<Float64Type>();
         assert_eq!(values.values(), &[1.0, 9.0]);
     }
+
+    #[test]
+    fn sorts_rows_by_configured_hot_label_priority_order() {
+        let cfg = SchemaConfig::default();
+        let mut b = ChunkBatchBuilder::new(cfg);
+        // Same __name__ and cluster; `instance` ("10.0.0.1") is lower than "10.0.0.9", but `job`
+        // ("b_job" vs "a_job") comes before `instance` in DEFAULT_HOT_LABELS.
+        b.push_series(
+            "up",
+            [
+                ("cluster", "c1"),
+                ("job", "b_job"),
+                ("namespace", "ns1"),
+                ("instance", "10.0.0.1"),
+            ],
+            [Sample::new(1000, 2.0)],
+        )
+        .unwrap();
+        b.push_series(
+            "up",
+            [
+                ("cluster", "c1"),
+                ("job", "a_job"),
+                ("namespace", "ns2"),
+                ("instance", "10.0.0.9"),
+            ],
+            [Sample::new(1000, 1.0)],
+        )
+        .unwrap();
+
+        let built = b.finish().unwrap();
+        let samples = built.batch.column(5).as_list::<i32>();
+        let values = samples
+            .values()
+            .as_struct()
+            .column(1)
+            .as_primitive::<Float64Type>();
+        // `a_job` sorts before `b_job` even though its `instance` is lexicographically larger.
+        assert_eq!(values.values(), &[1.0, 2.0]);
+    }
 }

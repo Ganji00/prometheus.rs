@@ -13,18 +13,17 @@
 
 //! Configuration for the canonical `hot_variant` columnar schema.
 
-use std::collections::BTreeSet;
-
 use crate::{COL_NAME, Error, Result};
 
-/// Default hot labels shredded into typed `Utf8View` columns inside `labels: ParquetVariant`.
-pub const DEFAULT_HOT_LABELS: &[&str] = &["cluster", "instance", "job", "namespace", "pod"];
+/// Default hot labels shredded into typed `Utf8View` columns inside `labels: ParquetVariant`,
+/// ordered from lower to higher cardinality for optimal sort clustering and prefix pruning.
+pub const DEFAULT_HOT_LABELS: &[&str] = &["cluster", "job", "namespace", "instance", "pod"];
 
 /// Controls fixed hot-label shredding and chunk sizing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaConfig {
-    /// Sorted, deduplicated hot label names shredded into typed `Utf8View` columns and used as
-    /// routing sort keys after `__name__`.
+    /// Deduplicated hot label names in sort-key priority order, shredded into typed `Utf8View`
+    /// columns and used as routing sort keys after `__name__`.
     hot_labels: Vec<String>,
     /// Optional cap on samples per chunk row. `None` keeps one chunk per series per batch.
     max_samples_per_chunk: Option<usize>,
@@ -40,9 +39,10 @@ impl Default for SchemaConfig {
 }
 
 impl SchemaConfig {
-    /// Creates a new configuration with sorted, validated `hot_labels`.
+    /// Creates a new configuration with validated, deduplicated `hot_labels`, preserving caller
+    /// order as the routing sort-key priority after `__name__`.
     pub fn new(hot_labels: impl IntoIterator<Item = impl Into<String>>) -> Result<Self> {
-        let mut set = BTreeSet::new();
+        let mut deduped: Vec<String> = Vec::new();
         for label in hot_labels {
             let label = label.into();
             if label.is_empty() {
@@ -56,10 +56,12 @@ impl SchemaConfig {
                         .to_owned(),
                 ));
             }
-            set.insert(label);
+            if !deduped.iter().any(|existing| existing == &label) {
+                deduped.push(label);
+            }
         }
         Ok(Self {
-            hot_labels: set.into_iter().collect(),
+            hot_labels: deduped,
             max_samples_per_chunk: None,
         })
     }
@@ -75,7 +77,7 @@ impl SchemaConfig {
         Ok(self)
     }
 
-    /// Returns the sorted hot label names shredded into typed columns.
+    /// Returns the hot label names shredded into typed columns in sort-key priority order.
     #[inline]
     pub fn hot_labels(&self) -> &[String] {
         &self.hot_labels
@@ -90,9 +92,7 @@ impl SchemaConfig {
     /// Returns `true` if `name` is configured as a shredded hot label.
     #[inline]
     pub fn is_hot_label(&self, name: &str) -> bool {
-        self.hot_labels
-            .binary_search_by(|s| s.as_str().cmp(name))
-            .is_ok()
+        self.hot_labels.iter().any(|s| s == name)
     }
 }
 
@@ -101,11 +101,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sorts_and_deduplicates_hot_labels() {
+    fn preserves_order_and_deduplicates_hot_labels() {
         let cfg = SchemaConfig::new(["pod", "job", "pod", "cluster"]).unwrap();
-        assert_eq!(cfg.hot_labels(), &["cluster", "job", "pod"]);
+        assert_eq!(cfg.hot_labels(), &["pod", "job", "cluster"]);
         assert!(cfg.is_hot_label("job"));
         assert!(!cfg.is_hot_label("handler"));
+        assert_eq!(
+            SchemaConfig::default().hot_labels(),
+            &["cluster", "job", "namespace", "instance", "pod"]
+        );
     }
 
     #[test]
