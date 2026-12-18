@@ -8,15 +8,17 @@ Per [PROM-116](https://github.com/prometheus/proposals/blob/main/proposals/0116-
 
 The binary serves the Prometheus instant query API, `GET|POST /api/v1/query`, over fake data. [promql-rs](https://github.com/prometheus-community/promql-rs) evaluates the PromQL. There is no ingestion and no storage yet.
 
-- `src/fake.rs`: `FakeSource`, a promql-rs `SeriesSource` that generates samples on a 15s grid for exactly the range each selector asks for, then delegates to promql-rs's `MemorySeriesSource`. Queries therefore find data at any evaluation time, including now, and the same query always gives the same answer. A real store replaces it behind the same trait.
-- `src/api.rs`: the HTTP API. It reads `query` and `time` like Go's `Request.FormValue` and writes the JSON body byte for byte the way Go Prometheus does.
-- `src/main.rs`: flag parsing and the server.
+These three files are placeholders, marked with `PLACEHOLDER(#<issue>)` as [CONTRIBUTING.md](../CONTRIBUTING.md#mark-placeholders) describes:
+
+- `src/fake.rs`: `FakeSource`, a promql-rs `SeriesSource` that generates samples on a 15s grid for exactly the range each selector asks for, then delegates to promql-rs's `MemorySeriesSource`. Queries therefore find data at any evaluation time, including now, and the same query always gives the same answer. The remote-read `SeriesSource` in [#38](https://github.com/prometheus-community/prometheus.rs/issues/38) replaces it behind the same trait.
+- `src/api.rs`: the HTTP API. It reads `query` and `time` like Go's `Request.FormValue` and writes the JSON body the way Go Prometheus does, with known gaps. It moves into `crates/http-api` with [#19](https://github.com/prometheus-community/prometheus.rs/issues/19), which owns Go parity.
+- `src/main.rs`: flag parsing and the server, until the binary skeleton in [#12](https://github.com/prometheus-community/prometheus.rs/issues/12).
 
 ## Run it
 
 ```sh
 cargo run -p prometheus-monolith -- --web.listen-address=127.0.0.1:9095
-curl -s 'http://127.0.0.1:9095/api/v1/query?query=sum by (job) (rate(http_requests_total[5m]))'
+curl -sG --data-urlencode 'query=sum by (job) (rate(http_requests_total[5m]))' http://127.0.0.1:9095/api/v1/query
 ```
 
 The fake series are:

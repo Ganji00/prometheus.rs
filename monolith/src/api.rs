@@ -318,8 +318,9 @@ fn write_point(out: &mut String, t_ms: i64, v: f64) {
     out.push_str("\"]");
 }
 
-/// Go's `jsonutil.MarshalTimestamp`: seconds with up to three decimals and
-/// no trailing zeros, written from integers rather than through a float.
+/// Go's `jsonutil.MarshalTimestamp`: whole seconds, plus exactly three
+/// decimals when there is a sub-second part, trailing zeros included
+/// (`.500`). Written from integers rather than through a float.
 pub fn write_timestamp(out: &mut String, t_ms: i64) {
     use std::fmt::Write;
     let abs = t_ms.unsigned_abs();
