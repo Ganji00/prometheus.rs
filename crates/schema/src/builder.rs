@@ -328,6 +328,7 @@ impl ChunkBatchBuilder {
             size_bytes: 0,
             metric_names: metric_names.into_iter().collect(),
             hot_label_bounds,
+            schema_version: SCHEMA_VERSION.to_owned(),
             layout: LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
             hot_labels: self.config.hot_labels().to_vec(),
         };
@@ -405,6 +406,8 @@ mod tests {
         assert_eq!(built.batch.num_rows(), 3);
         assert_eq!(built.meta.row_count, 3);
         assert_eq!(built.meta.sample_count, 4);
+        assert_eq!(built.meta.schema_version, SCHEMA_VERSION);
+        assert_eq!(built.meta.layout, LAYOUT_CHUNK_HOT_VARIANT_V1);
         assert_eq!(built.meta.min_ts, 1000);
         assert_eq!(built.meta.max_ts, 3000);
         assert_eq!(built.meta.metric_names, vec!["a_metric", "z_metric"]);

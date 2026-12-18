@@ -70,6 +70,8 @@ pub struct FileMeta {
     pub metric_names: Vec<String>,
     /// Per-hot-label inclusive min/max value bounds for non-empty values in the file.
     pub hot_label_bounds: BTreeMap<String, ColumnBounds>,
+    /// Columnar schema version identifier matching [`crate::META_SCHEMA_VERSION`] (for example `"1"`).
+    pub schema_version: String,
     /// Physical layout identifier (for example `chunk_hot_variant_v1`).
     pub layout: String,
     /// Shredded hot label names stored in the file's `labels` Variant column (in sort-key order).
@@ -131,6 +133,7 @@ mod tests {
             size_bytes: 512,
             metric_names: vec!["http_requests_total".to_owned(), "up".to_owned()],
             hot_label_bounds: bounds,
+            schema_version: crate::SCHEMA_VERSION.to_owned(),
             layout: crate::LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
             hot_labels: vec!["namespace".to_owned(), "pod".to_owned()],
         };
