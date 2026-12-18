@@ -23,12 +23,6 @@ Contributions are welcome. This repository incubates modular Rust crates for sin
 - Keep our crates lean on dependencies so they act as reusable foundations. Many dependencies slow us down, given the low auditability and high maintenance cost every dependency carries. In this AI era we want to provide trust that our code can move fast and be dependable.
 - Any new third-party dependency must be justified in the PR description.
 
-### Mark placeholders
-
-- Early PRs often need stand-in code, such as fake data or a temporary API, to wire real pieces together. Mark it with `PLACEHOLDER(#<issue>)` and what replaces it, for example `//! PLACEHOLDER(#123): generated data until a storage-backed SeriesSource lands.`
-- Use `//!` for a whole module and `//` for a single item. The linked issue tracks the replacement.
-- Reviewers judge placeholder code by whether it unblocks the next step, not by its polish. List the placeholders in the PR description.
-
 ### Monorepo boundaries
 
 - Not every Prometheus Rust crate belongs in this monorepo. Crates used directly by non-Prometheus projects (such as [prometheus/scrape.rs](https://github.com/prometheus/scrape.rs) for OpenTelemetry) stay in their own repositories so downstream users can adopt them without extra coupling.
