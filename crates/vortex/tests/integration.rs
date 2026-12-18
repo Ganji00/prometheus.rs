@@ -16,13 +16,125 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, TimestampMillisecondType};
+use arrow_array::{Array, RecordBatch, StringViewArray, StructArray};
+use arrow_schema::Schema;
+use parquet_variant::Variant;
+use parquet_variant_compute::VariantArray;
 use prometheus_schema::{
-    ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample, SchemaConfig, is_stale_nan,
+    COL_LABELS, COL_NAME, COL_SAMPLES, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample,
+    SchemaConfig, is_stale_nan, validate_schema,
 };
 use prometheus_vortex::{
-    CompressionPreset, default_session, merge_disjoint_l0, open_vortex_buffer, open_vortex_file,
-    read_chunks, write_vortex_bytes, write_vortex_file,
+    CompressionPreset, VortexFile, VortexSession, default_session, merge_disjoint_l0,
+    open_vortex_buffer, open_vortex_file, read_all_batches, write_vortex_bytes, write_vortex_file,
 };
+
+#[derive(Debug, PartialEq)]
+struct DecodedChunk {
+    name: String,
+    labels: Vec<(String, String)>,
+    samples: Vec<Sample>,
+}
+
+async fn read_chunks(
+    session: &VortexSession,
+    file: &VortexFile,
+    schema: &Schema,
+) -> Vec<DecodedChunk> {
+    let hot_labels = validate_schema(schema).unwrap();
+    let batches = read_all_batches(session, file, schema).await.unwrap();
+    let mut chunks = Vec::new();
+    for batch in &batches {
+        decode_batch_chunks(batch, &hot_labels, &mut chunks);
+    }
+    chunks
+}
+
+fn decode_batch_chunks(batch: &RecordBatch, hot_labels: &[String], out: &mut Vec<DecodedChunk>) {
+    let rows = batch.num_rows();
+    if rows == 0 {
+        return;
+    }
+
+    let names = batch.column_by_name(COL_NAME).unwrap().as_string_view();
+    let labels_col = batch.column_by_name(COL_LABELS).unwrap();
+    let samples_list = batch.column_by_name(COL_SAMPLES).unwrap().as_list::<i32>();
+
+    let va = VariantArray::try_new(labels_col.as_ref()).unwrap();
+    let metadata = va.metadata_column().as_binary_view();
+    let residual_val = va.value_column().as_binary_view();
+    let typed_struct = va.typed_value_column().map(|t| t.as_struct());
+
+    let hot_cols: Vec<(&str, &StructArray, &StringViewArray)> = if let Some(typed) = typed_struct {
+        hot_labels
+            .iter()
+            .map(|key| {
+                let hot_struct = typed.column_by_name(key).unwrap().as_struct();
+                let sv = hot_struct
+                    .column_by_name("typed_value")
+                    .unwrap()
+                    .as_string_view();
+                (key.as_str(), hot_struct, sv)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let sample_inner = samples_list.values().as_struct();
+    let ts_values = sample_inner
+        .column(0)
+        .as_primitive::<TimestampMillisecondType>()
+        .values();
+    let val_values = sample_inner
+        .column(1)
+        .as_primitive::<Float64Type>()
+        .values();
+    let offsets = samples_list.value_offsets();
+
+    for r in 0..rows {
+        let mut labels = Vec::new();
+        let typed_null = typed_struct.is_some_and(|t| t.is_null(r));
+        if !typed_null {
+            for &(k, hot_struct, sv) in &hot_cols {
+                if !hot_struct.is_null(r) && !sv.is_null(r) {
+                    let v = sv.value(r);
+                    if !v.is_empty() {
+                        labels.push((k.to_owned(), v.to_owned()));
+                    }
+                }
+            }
+        }
+        if !residual_val.is_null(r) {
+            let v = Variant::try_new(metadata.value(r), residual_val.value(r)).unwrap();
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj.iter() {
+                    if k != COL_NAME
+                        && let Some(s) = val.as_string()
+                        && !s.is_empty()
+                    {
+                        labels.push((k.to_owned(), s.to_owned()));
+                    }
+                }
+            }
+        }
+        labels.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let start = offsets[r] as usize;
+        let end = offsets[r + 1] as usize;
+        let samples = (start..end)
+            .map(|i| Sample::new(ts_values[i], val_values[i]))
+            .collect();
+
+        out.push(DecodedChunk {
+            name: names.value(r).to_owned(),
+            labels,
+            samples,
+        });
+    }
+}
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -64,9 +176,7 @@ async fn stale_nan_bit_pattern_preserved_across_both_presets() {
         assert!(meta.size_bytes > 0);
 
         let file = open_vortex_buffer(&session, bytes).unwrap();
-        let chunks = read_chunks(&session, &file, built.batch.schema().as_ref())
-            .await
-            .unwrap();
+        let chunks = read_chunks(&session, &file, built.batch.schema().as_ref()).await;
         assert_eq!(chunks.len(), 1);
         let decoded = &chunks[0].samples;
         assert_eq!(decoded.len(), 256);
@@ -117,9 +227,7 @@ async fn round_trip_local_file_and_disjoint_l0_merge() {
     assert!(meta1.size_bytes > 0);
 
     let file1 = open_vortex_file(&session, &path).await.unwrap();
-    let decoded1 = read_chunks(&session, &file1, built1.batch.schema().as_ref())
-        .await
-        .unwrap();
+    let decoded1 = read_chunks(&session, &file1, built1.batch.schema().as_ref()).await;
     assert_eq!(decoded1.len(), 1);
     assert_eq!(decoded1[0].name, "http_requests_total");
     assert_eq!(
@@ -168,9 +276,7 @@ async fn round_trip_local_file_and_disjoint_l0_merge() {
     assert_eq!(merged_rows, 2);
 
     let merged_file = open_vortex_buffer(&session, merged_bytes).unwrap();
-    let merged_chunks = read_chunks(&session, &merged_file, built1.batch.schema().as_ref())
-        .await
-        .unwrap();
+    let merged_chunks = read_chunks(&session, &merged_file, built1.batch.schema().as_ref()).await;
     assert_eq!(merged_chunks.len(), 2);
     assert_eq!(merged_chunks[0].name, "http_requests_total");
     assert_eq!(merged_chunks[0].labels, decoded1[0].labels);
@@ -238,7 +344,6 @@ async fn empty_batch_and_empty_hot_labels_round_trip() {
     assert!(
         read_chunks(&session, &empty_file, empty_built.batch.schema().as_ref())
             .await
-            .unwrap()
             .is_empty()
     );
 
@@ -256,9 +361,7 @@ async fn empty_batch_and_empty_hot_labels_round_trip() {
         .await
         .unwrap();
     let file = open_vortex_buffer(&session, bytes).unwrap();
-    let decoded = read_chunks(&session, &file, built.batch.schema().as_ref())
-        .await
-        .unwrap();
+    let decoded = read_chunks(&session, &file, built.batch.schema().as_ref()).await;
     assert_eq!(decoded.len(), 1);
     assert_eq!(
         decoded[0].labels,

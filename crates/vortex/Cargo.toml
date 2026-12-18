@@ -15,14 +15,14 @@ arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 futures-util = { workspace = true }
-parquet-variant = { workspace = true }
-parquet-variant-compute = { workspace = true }
 prometheus-schema = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
 vortex = { workspace = true }
 
 [dev-dependencies]
+parquet-variant = { workspace = true }
+parquet-variant-compute = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

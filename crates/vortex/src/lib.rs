@@ -20,9 +20,7 @@
 mod reader;
 mod writer;
 
-pub use reader::{
-    DecodedChunk, open_vortex_buffer, open_vortex_file, read_all_batches, read_chunks,
-};
+pub use reader::{open_vortex_buffer, open_vortex_file, read_all_batches};
 pub use vortex::buffer::ByteBuffer;
 pub use vortex::file::VortexFile;
 pub use vortex::session::VortexSession;
