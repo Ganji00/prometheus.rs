@@ -1,5 +1,4 @@
-//! PLACEHOLDER(#19): moves into `crates/http-api`, which owns Go parity and its tests.
-//!
+// PLACEHOLDER(#19): moves into `crates/http-api`, which owns Go parity and its tests.
 //! A minimal Prometheus HTTP API: `GET|POST /api/v1/query`.
 //!
 //! The request and response format follow Go Prometheus's `web/api/v1`:

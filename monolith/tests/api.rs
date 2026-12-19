@@ -1,5 +1,4 @@
-//! PLACEHOLDER(#19): moves into `crates/http-api` together with `src/api.rs`.
-//!
+// PLACEHOLDER(#19): moves into `crates/http-api` together with `src/api.rs`.
 //! `/api/v1/query` end to end through the axum router, over the demo data.
 
 use std::sync::Arc;

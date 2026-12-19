@@ -1,5 +1,4 @@
-//! PLACEHOLDER(#38): generated data until the remote-read `SeriesSource` lands.
-//!
+// PLACEHOLDER(#38): generated data until the remote-read `SeriesSource` lands.
 //! A fake in-memory store that makes up its samples on demand.
 //!
 //! [`FakeSource`] holds a fixed set of series, each described by a function

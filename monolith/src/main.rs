@@ -1,5 +1,4 @@
-//! PLACEHOLDER(#12): hand-written flags and Ctrl-C shutdown until the binary skeleton lands.
-//!
+// PLACEHOLDER(#12): hand-written flags and Ctrl-C shutdown until the binary skeleton lands.
 //! `prometheus-monolith`: serves `/api/v1/query` over fake in-memory data.
 
 use std::process::ExitCode;
