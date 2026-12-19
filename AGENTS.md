@@ -44,15 +44,17 @@ toolchain is far newer than the MSRV, so a feature that compiles locally can sti
 
 ## Placeholder code
 
-Mark code that a later change replaces, such as fake data or a stand-in API, with `PLACEHOLDER(#<issue>)`
-followed by what replaces it. The issue tracks the replacement.
+Introduce placeholder code, such as fake data or a stand-in API, only when the human scoped that part
+out of the change. Mark it with a plain `//` comment, `PLACEHOLDER(#<issue>)` followed by what replaces it:
 
 ```rust
-//! PLACEHOLDER(#123): generated data until a storage-backed `SeriesSource` lands.
+// PLACEHOLDER(#123): generated data until a storage-backed `SeriesSource` lands.
 ```
 
-Use `//!` when a whole module is a placeholder, and `//` above a single item otherwise. List the
-placeholders in the PR body so reviewers know which code is temporary.
+`#<issue>` is a separate open issue that tracks the replacement; when none exists, ask the human to
+create or name one. For a whole module, put the comment at the top of the file, above any `//!` module
+docs; otherwise put it above the item. A plain `//` keeps the marker out of `cargo doc` and the
+`missing_docs` lint. List the placeholders in the PR body so reviewers know which code is temporary.
 
 ## Test data
 
