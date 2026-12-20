@@ -31,6 +31,13 @@ pub const HEADER_WRITTEN_HISTOGRAMS: &str = "X-Prometheus-Remote-Write-Histogram
 /// HTTP response header reporting written exemplars per Remote Write 2.0.
 pub const HEADER_WRITTEN_EXEMPLARS: &str = "X-Prometheus-Remote-Write-Exemplars-Written";
 
+/// Maximum symbol-table `Vec` capacity retained between calls on [`Rw2Decoder`].
+const MAX_RETAINED_SYMBOLS: usize = 4096;
+/// Maximum `TimeSeries` `Vec` capacity retained between calls on [`Rw2Decoder`].
+const MAX_RETAINED_SERIES: usize = 4096;
+/// Maximum per-series label scratch capacity retained between calls on [`Rw2Decoder`].
+const MAX_RETAINED_LABELS: usize = 128;
+
 /// Standard Remote Write 2.0 response accounting headers derived from [`IngestStats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rw2ResponseHeaders {
@@ -168,24 +175,24 @@ impl Rw2Decoder {
         encoding: Compression,
         compressed: &[u8],
     ) -> Result<IngestBatch, IngestError> {
-        let raw = self.decompressor.decompress(
-            encoding,
-            compressed,
-            self.config.max_compressed_bytes,
-            self.config.max_decoded_bytes,
-            self.config.max_zstd_window_bytes,
-        )?;
-        self.proto_req.clear();
-        self.proto_req
-            .merge(raw)
-            .map_err(|e| IngestError::ProtoDecode(e.to_string()))?;
-
-        // Move the recycled request out briefly to avoid borrow conflicts with scratch buffers,
-        // then restore it so its backing Vec capacities stay warm across calls.
-        let req = std::mem::take(&mut self.proto_req);
-        let result = self.decode_request(&req);
-        self.proto_req = req;
-        result
+        let merge_res = {
+            let raw = self.decompressor.decompress(
+                encoding,
+                compressed,
+                self.config.max_compressed_bytes,
+                self.config.max_decoded_bytes,
+                self.config.max_zstd_window_bytes,
+            )?;
+            self.proto_req.clear();
+            self.proto_req.merge(raw)
+        };
+        // Release raw wire bytes immediately and trim oversized buffers after spikes.
+        self.decompressor.trim_buffers();
+        if let Err(e) = merge_res {
+            self.reset_scratch();
+            return Err(IngestError::ProtoDecode(e.to_string()));
+        }
+        self.decode_merged_request()
     }
 
     /// Decodes an uncompressed protobuf `io.prometheus.write.v2.Request` byte slice.
@@ -196,14 +203,36 @@ impl Rw2Decoder {
             });
         }
         self.proto_req.clear();
-        self.proto_req
-            .merge(protobuf)
-            .map_err(|e| IngestError::ProtoDecode(e.to_string()))?;
+        if let Err(e) = self.proto_req.merge(protobuf) {
+            self.reset_scratch();
+            return Err(IngestError::ProtoDecode(e.to_string()));
+        }
+        self.decode_merged_request()
+    }
 
+    fn decode_merged_request(&mut self) -> Result<IngestBatch, IngestError> {
+        // Move the recycled request out briefly to avoid borrow conflicts with scratch buffers,
+        // then clear and trim it so payloads are never retained while idle and spikes cannot pin
+        // multi-gigabyte capacities.
         let req = std::mem::take(&mut self.proto_req);
         let result = self.decode_request(&req);
         self.proto_req = req;
+        self.reset_scratch();
         result
+    }
+
+    fn reset_scratch(&mut self) {
+        self.proto_req.clear();
+        if self.proto_req.symbols.capacity() > MAX_RETAINED_SYMBOLS {
+            self.proto_req.symbols.shrink_to(MAX_RETAINED_SYMBOLS);
+        }
+        if self.proto_req.timeseries.capacity() > MAX_RETAINED_SERIES {
+            self.proto_req.timeseries.shrink_to(MAX_RETAINED_SERIES);
+        }
+        self.label_pairs.clear();
+        if self.label_pairs.capacity() > MAX_RETAINED_LABELS {
+            self.label_pairs.shrink_to(MAX_RETAINED_LABELS);
+        }
     }
 
     /// Converts an already-decoded [`write_v2::Request`] directly into a canonical [`IngestBatch`].
@@ -778,5 +807,45 @@ mod tests {
             .column(1)
             .as_primitive::<Float64Type>();
         assert_eq!(values.values(), &[2.0]);
+    }
+
+    #[test]
+    fn clears_and_trims_scratch_buffers_after_large_or_failed_requests() {
+        let mut decoder = Rw2Decoder::default();
+
+        // Repeated 2-byte empty TimeSeries entries grow proto_req.timeseries past
+        // MAX_RETAINED_SERIES before failing validation with 400.
+        let mut spike_pb = Vec::with_capacity((MAX_RETAINED_SERIES + 512) * 2);
+        for _ in 0..(MAX_RETAINED_SERIES + 512) {
+            spike_pb.extend_from_slice(&[0x2a, 0x00]);
+        }
+        assert_eq!(
+            decoder
+                .decode_protobuf(&spike_pb)
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+        assert!(decoder.proto_req.timeseries.is_empty());
+        assert!(decoder.proto_req.symbols.is_empty());
+        assert!(decoder.proto_req.timeseries.capacity() <= MAX_RETAINED_SERIES * 2);
+
+        // Successful decode must also clear live proto_req payload before returning.
+        let ok_req = make_req(
+            &["", "__name__", "up"],
+            vec![write_v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                samples: vec![write_v2::Sample {
+                    value: 1.0,
+                    timestamp: 1_000,
+                    start_timestamp: 0,
+                }],
+                ..Default::default()
+            }],
+        );
+        let ok_pb = ok_req.encode_to_vec();
+        let _ = decoder.decode_protobuf(&ok_pb).unwrap();
+        assert!(decoder.proto_req.symbols.is_empty());
+        assert!(decoder.proto_req.timeseries.is_empty());
     }
 }

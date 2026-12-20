@@ -33,6 +33,8 @@ pub const DEFAULT_MAX_ZSTD_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 /// Strict upper bound on raw Snappy block expansion (`Copy-2` emits at most 64 bytes per 3 input
 /// bytes, so no valid Snappy stream can exceed 22x its compressed length).
 const MAX_SNAPPY_EXPANSION_RATIO: usize = 22;
+/// Maximum decompressed scratch buffer capacity kept warm across calls (1 MiB).
+const MAX_RETAINED_BUF_BYTES: usize = 1024 * 1024;
 
 /// Supported compression codings for Remote Write 2.0 request bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +160,17 @@ impl Decompressor {
         }
     }
 
+    /// Clears the output scratch buffer and trims oversized capacities after spikes or errors.
+    pub(crate) fn trim_buffers(&mut self) {
+        let oversized = self.buf.capacity() > MAX_RETAINED_BUF_BYTES;
+        self.buf.clear();
+        if oversized {
+            self.buf.shrink_to(MAX_RETAINED_BUF_BYTES);
+            // Release any multi-MiB RingBuffer retained by ruzstd after an oversized frame.
+            self.zstd = FrameDecoder::new();
+        }
+    }
+
     /// Decompresses `compressed` into the internal reusable buffer, enforcing compressed,
     /// decompressed, and zstd window size limits before allocating.
     pub(crate) fn decompress(
@@ -168,6 +181,30 @@ impl Decompressor {
         max_decoded_bytes: usize,
         max_zstd_window_bytes: u64,
     ) -> Result<&[u8], IngestError> {
+        let res = self.decompress_inner(
+            encoding,
+            compressed,
+            max_compressed_bytes,
+            max_decoded_bytes,
+            max_zstd_window_bytes,
+        );
+        if res.is_err() {
+            self.trim_buffers();
+            if encoding == Compression::Zstd {
+                self.zstd = FrameDecoder::new();
+            }
+        }
+        res.map(|()| self.buf.as_slice())
+    }
+
+    fn decompress_inner(
+        &mut self,
+        encoding: Compression,
+        compressed: &[u8],
+        max_compressed_bytes: usize,
+        max_decoded_bytes: usize,
+        max_zstd_window_bytes: u64,
+    ) -> Result<(), IngestError> {
         if compressed.len() > max_compressed_bytes {
             return Err(IngestError::PayloadTooLarge {
                 limit: max_compressed_bytes,
@@ -259,7 +296,7 @@ impl Decompressor {
                 }
             }
         }
-        Ok(&self.buf)
+        Ok(())
     }
 }
 
