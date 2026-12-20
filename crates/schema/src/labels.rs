@@ -21,12 +21,12 @@ use std::sync::Arc;
 
 use arrow_array::builder::{StringViewBuilder, make_view};
 use arrow_array::{ArrayRef, BinaryViewArray, StructArray};
-use arrow_buffer::{Buffer, ScalarBuffer};
+use arrow_buffer::{Buffer, NullBufferBuilder, ScalarBuffer};
 use arrow_schema::{ArrowError, DataType, Field, Fields};
 use parquet_variant::{
-    ObjectBuilder, ReadOnlyMetadataBuilder, VariantMetadata, WritableMetadataBuilder,
+    ObjectBuilder, ParentState, ReadOnlyMetadataBuilder, ValueBuilder, VariantMetadata,
+    WritableMetadataBuilder,
 };
-use parquet_variant_compute::VariantValueArrayBuilder;
 
 use crate::{Error, Result};
 
@@ -112,12 +112,7 @@ impl MetadataColumn {
         }
 
         let bytes = Buffer::from_vec(writer.into_inner());
-        // Arrow view offsets are 32-bit and all dictionaries live in one buffer.
-        if i32::try_from(bytes.len()).is_err() {
-            return Err(Error::InvalidData(
-                "label name dictionaries in a single batch exceed i32::MAX bytes".to_owned(),
-            ));
-        }
+        check_view_buffer_len("label name dictionaries", bytes.len())?;
         Ok(Self {
             bytes,
             ends,
@@ -147,6 +142,16 @@ impl MetadataColumn {
     }
 }
 
+/// Arrow view offsets are 32-bit, so a buffer that views point into must not outgrow them.
+fn check_view_buffer_len(what: &str, len: usize) -> Result<()> {
+    if i32::try_from(len).is_err() {
+        return Err(Error::InvalidData(format!(
+            "{what} in a single batch exceed i32::MAX bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn same_names(a: &[(String, String)], b: &[(String, String)]) -> bool {
     a.iter().map(|(k, _)| k).eq(b.iter().map(|(k, _)| k))
 }
@@ -164,16 +169,21 @@ fn build_residual_values(
         .map(|(_, bytes)| VariantMetadata::try_new(bytes))
         .collect::<std::result::Result<Vec<_>, ArrowError>>()?;
 
-    let mut values = VariantValueArrayBuilder::new(rows.len());
+    // `VariantValueArrayBuilder` panics when its buffer outgrows the view offsets and does not expose
+    // the buffer length, so track the row boundaries here and return an error instead.
+    let mut values = ValueBuilder::new();
+    let mut ends = Vec::with_capacity(rows.len());
+    let mut nulls = NullBufferBuilder::new(rows.len());
     for (row, &dict) in rows.iter().zip(&metadata.row_dicts) {
         let num_hot = row.hot_values.iter().filter(|v| !v.is_empty()).count();
         if !hot_labels.is_empty() && num_hot == row.all_labels.len() {
-            values.append_null();
+            ends.push(values.offset());
+            nulls.append_null();
             continue;
         }
         let dict = &dicts[dict];
         let mut names = ReadOnlyMetadataBuilder::new(dict);
-        let mut object = ObjectBuilder::new(values.parent_state(&mut names), false);
+        let mut object = ObjectBuilder::new(ParentState::variant(&mut values, &mut names), false);
         // The dictionary holds exactly this row's label names in order. Passing its own strings
         // lets the builder resolve field IDs without hashing.
         for (name, (_, value)) in dict.iter().zip(row.all_labels) {
@@ -182,8 +192,25 @@ fn build_residual_values(
             }
         }
         object.finish();
+        check_view_buffer_len("labels that are not shredded", values.offset())?;
+        ends.push(values.offset());
+        nulls.append_non_null();
     }
-    Ok(values.build()?)
+
+    let bytes = Buffer::from_vec(values.into_inner());
+    let mut start = 0;
+    let views: ScalarBuffer<u128> = ends
+        .into_iter()
+        .map(|end| {
+            let offset = std::mem::replace(&mut start, end);
+            make_view(&bytes[offset..end], 0, offset as u32)
+        })
+        .collect();
+    Ok(BinaryViewArray::try_new(
+        views,
+        vec![bytes],
+        nulls.finish(),
+    )?)
 }
 
 /// Builds `typed_value`: one `{value, typed_value}` struct per hot label.
@@ -308,6 +335,14 @@ mod tests {
                 assert_eq!(actual.as_struct(), &encode_then_shred(&hot, sets));
             }
         }
+    }
+
+    #[test]
+    fn rejects_buffers_that_outgrow_view_offsets() {
+        let max = i32::MAX as usize;
+        assert!(check_view_buffer_len("labels", max).is_ok());
+        let err = check_view_buffer_len("labels", max + 1).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err}");
     }
 
     #[test]

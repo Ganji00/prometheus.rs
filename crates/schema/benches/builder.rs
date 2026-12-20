@@ -71,6 +71,18 @@ fn series_fixture(unique_label_names: bool) -> Vec<Series> {
         .collect()
 }
 
+/// Bytes of raw input per iteration: names, label names and values, and samples.
+fn input_bytes(series: &[Series], num_samples: usize) -> u64 {
+    let sample_bytes = num_samples * size_of::<Sample>();
+    series
+        .iter()
+        .map(|s| {
+            let labels: usize = s.labels.iter().map(|(k, v)| k.len() + v.len()).sum();
+            (s.name.len() + labels + sample_bytes) as u64
+        })
+        .sum()
+}
+
 fn push_all(config: &SchemaConfig, series: &[Series], samples: &[Sample]) -> ChunkBatchBuilder {
     let mut builder = ChunkBatchBuilder::new(config.clone());
     for s in series {
@@ -102,6 +114,7 @@ fn main() {
         let samples: Vec<Sample> = (0..num_samples)
             .map(|i| Sample::new(1_760_000_000_000 + i as i64 * 15_000, i as f64 * 3.0))
             .collect();
+        let bytes = input_bytes(series, num_samples);
 
         // `finish` consumes the builder, so `op=build` includes pushing. Subtract `op=push` to
         // estimate `finish` alone.
@@ -111,6 +124,7 @@ fn main() {
             let samples = samples.clone();
             suite = suite.bench(format!("ChunkBatchBuilder/case={case}/op={op}"), move |b| {
                 b.report_allocs();
+                b.set_bytes(bytes);
                 b.reset_timer();
                 while b.keep_running() {
                     let builder = push_all(&config, series, &samples);
