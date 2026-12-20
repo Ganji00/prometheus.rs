@@ -13,7 +13,7 @@
 
 //! Local `.vortex` writer and zero-unification disjoint merge helpers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
@@ -104,8 +104,25 @@ pub async fn write_vortex_bytes(
     Ok((bytes, meta))
 }
 
-/// Atomically writes a [`BuiltBatch`] to a local `.vortex` file via a sibling temporary file and
-/// rename, returning the finalized [`FileMeta`] with `size_bytes` set.
+/// Removes a temporary file on error or async future cancellation unless disarmed after rename.
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Atomically writes a [`BuiltBatch`] to a local `.vortex` file via an exclusively created sibling
+/// temporary file, `fsync`, and rename, returning the finalized [`FileMeta`] with `size_bytes` set.
 pub async fn write_vortex_file(
     session: &VortexSession,
     path: impl AsRef<Path>,
@@ -113,7 +130,18 @@ pub async fn write_vortex_file(
     preset: CompressionPreset,
 ) -> Result<FileMeta> {
     let path = path.as_ref();
-    let (bytes, meta) = write_vortex_bytes(session, built, preset).await?;
+    if path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path must include a file name",
+        )
+        .into());
+    }
+
+    let opts = build_write_options(session, built.batch.schema().as_ref(), preset)?;
+    let arr: VxArrayRef = session
+        .arrow()
+        .from_arrow_record_batch(built.batch.clone(), built.batch.schema().as_ref())?;
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -121,23 +149,51 @@ pub async fn write_vortex_file(
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{seq}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("part"),
-        std::process::id(),
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    if let Err(err) = async {
-        tokio::fs::write(&tmp_path, bytes.as_slice()).await?;
-        tokio::fs::rename(&tmp_path, path).await
-    }
-    .await
+    let (mut file, tmp_path) = create_temp_sibling(path).await?;
+    let mut guard = TempFileGuard(Some(tmp_path.clone()));
+
+    let summary = opts.write(&mut file, arr.to_array_stream()).await?;
+    file.sync_all().await?;
+    drop(file);
+
+    tokio::fs::rename(&tmp_path, path).await?;
+    guard.disarm();
+
+    #[cfg(unix)]
     {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(err.into());
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::File::open(dir).await?.sync_all().await?;
     }
+
+    let mut meta = built.meta.clone();
+    meta.size_bytes = summary.size();
     Ok(meta)
+}
+
+async fn create_temp_sibling(path: &Path) -> std::io::Result<(tokio::fs::File, PathBuf)> {
+    const MAX_ATTEMPTS: usize = 64;
+    let pid = std::process::id();
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!(".prom-vortex.tmp.{pid}.{seq}"));
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .await
+        {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary sibling file",
+    ))
 }
 
 /// Merges multiple disjoint-label `.vortex` buffers sharing the exact same fixed `hot_variant`
