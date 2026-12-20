@@ -15,6 +15,7 @@
 
 use std::io::Read;
 
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 
 use crate::error::IngestError;
@@ -210,11 +211,33 @@ impl Decompressor {
                 // Support both single-frame and concatenated multi-frame zstd streams.
                 while !cursor.is_empty() {
                     let mut stream =
-                        StreamingDecoder::new_with_decoder(&mut cursor, &mut self.zstd)
-                            .map_err(|e| IngestError::Decompress(format!("zstd header: {e}")))?;
-                    let remaining_budget = max_decoded_bytes
-                        .saturating_sub(self.buf.len())
-                        .saturating_add(1);
+                        match StreamingDecoder::new_with_decoder(&mut cursor, &mut self.zstd) {
+                            Ok(stream) => stream,
+                            Err(FrameDecoderError::ReadFrameHeaderError(
+                                ReadFrameHeaderError::SkipFrame { length, .. },
+                            )) => {
+                                // Per RFC 8878 §3.1.2, decoders must skip skippable frames.
+                                let skip = length as usize;
+                                cursor = cursor.get(skip..).ok_or_else(|| {
+                                    IngestError::Decompress(
+                                        "truncated zstd skippable frame".to_owned(),
+                                    )
+                                })?;
+                                continue;
+                            }
+                            Err(e) => {
+                                return Err(IngestError::Decompress(format!("zstd header: {e}")));
+                            }
+                        };
+                    let remaining_bytes = max_decoded_bytes.saturating_sub(self.buf.len());
+                    // Reject frames whose declared Frame_Content_Size exceeds the remaining
+                    // budget before decoding any blocks.
+                    if stream.decoder.content_size() > remaining_bytes as u64 {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: max_decoded_bytes,
+                        });
+                    }
+                    let remaining_budget = remaining_bytes.saturating_add(1);
                     let mut limited = (&mut stream).take(remaining_budget as u64);
                     limited
                         .read_to_end(&mut self.buf)
@@ -350,5 +373,64 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.http_status_code(), 400);
         assert!(err.to_string().contains("checksum"), "got: {err}");
+    }
+
+    #[test]
+    fn zstd_prechecks_fcs_and_handles_skippable_frames() {
+        let mut dec = Decompressor::new();
+
+        // Header-only frame declaring Window=1 KiB and 4-byte FCS = 10 MiB (no block data).
+        // Must fail immediately with 413 from the FCS pre-check rather than 400 truncated block.
+        let mut fcs_bomb = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x80, // FHD: Single_Segment=0, FCS_Flag=2 (4-byte FCS)
+            0x00, // Window_Descriptor: 1 KiB
+        ];
+        fcs_bomb.extend_from_slice(&(10u32 * 1024 * 1024).to_le_bytes());
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &fcs_bomb,
+                DEFAULT_MAX_BODY_BYTES,
+                1024,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert_eq!(err.http_status_code(), 413);
+
+        // RFC 8878 skippable frame followed by a normal compressed frame.
+        let payload = b"prometheus rw2 zstd payload";
+        let mut with_skip = vec![
+            0x50, 0x2a, 0x4d, 0x18, // Skippable magic 0x184D2A50
+            0x04, 0x00, 0x00, 0x00, // Skippable frame length = 4
+            0xde, 0xad, 0xbe, 0xef, // Skippable payload
+        ];
+        with_skip.extend_from_slice(&ruzstd::encoding::compress_to_vec(
+            payload.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        ));
+        let out = dec
+            .decompress(
+                Compression::Zstd,
+                &with_skip,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap();
+        assert_eq!(out, payload);
+
+        // Truncated skippable frame must return 400.
+        let truncated_skip = [0x50, 0x2a, 0x4d, 0x18, 0x10, 0x00, 0x00, 0x00, 0x01, 0x02];
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &truncated_skip,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert_eq!(err.http_status_code(), 400);
     }
 }
