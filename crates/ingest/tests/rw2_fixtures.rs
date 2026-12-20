@@ -25,7 +25,10 @@ use prometheus_ingest::{
     Compression, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS, HEADER_WRITTEN_SAMPLES,
     IngestConfig, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
 };
-use prometheus_schema::{hot_variant_schema, is_stale_nan, validate_schema};
+use prometheus_schema::{
+    ColumnBounds, LAYOUT_CHUNK_HOT_VARIANT_V1, SCHEMA_VERSION, hot_variant_schema, is_stale_nan,
+    validate_schema,
+};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -64,6 +67,7 @@ fn assert_matches_expected(
     expected: &ExpectedFixture,
     cfg: &IngestConfig,
 ) {
+    assert_eq!(out.stats.series, 4);
     assert_eq!(out.stats.written_samples, expected.written_samples);
     assert_eq!(out.stats.skipped_histograms, expected.skipped_histograms);
     assert_eq!(out.stats.skipped_exemplars, expected.skipped_exemplars);
@@ -81,9 +85,30 @@ fn assert_matches_expected(
     let batch = &out.batch;
     assert_eq!(batch.schema(), hot_variant_schema(cfg.schema()));
     let hot_labels = validate_schema(batch.schema().as_ref()).unwrap();
+    assert_eq!(batch.num_rows(), 3);
+
+    // Verify FileMeta bounds, counts, and schema descriptors.
+    assert_eq!(out.meta.min_ts, 1_700_000_000_000);
+    assert_eq!(out.meta.max_ts, 1_700_000_030_000);
+    assert_eq!(out.meta.row_count, 3);
+    assert_eq!(out.meta.sample_count, expected.written_samples);
+    assert_eq!(out.meta.size_bytes, 0);
+    assert_eq!(
+        out.meta.metric_names,
+        vec!["http.server.duration.seconds", "http_requests_total"]
+    );
+    assert_eq!(
+        out.meta.hot_label_bounds,
+        BTreeMap::from([("job".to_owned(), ColumnBounds::single("api"))])
+    );
+    assert_eq!(out.meta.schema_version, SCHEMA_VERSION);
+    assert_eq!(out.meta.layout, LAYOUT_CHUNK_HOT_VARIANT_V1);
+    assert_eq!(out.meta.hot_labels, cfg.schema().hot_labels());
 
     let names = batch.column(0).as_string_view();
     let series_ids = batch.column(1).as_primitive::<UInt64Type>();
+    let min_ts_col = batch.column(2).as_primitive::<TimestampMillisecondType>();
+    let max_ts_col = batch.column(3).as_primitive::<TimestampMillisecondType>();
     let va = VariantArray::try_new(batch.column(4).as_ref()).unwrap();
     let metadata = va.metadata_column().as_binary_view();
     let residual_val = va.value_column().as_binary_view();
@@ -96,9 +121,17 @@ fn assert_matches_expected(
     let histograms = batch.column(6);
     assert_eq!(histograms.logical_null_count(), batch.num_rows());
 
+    // Canonical sort order places the UTF-8 metric (`http.server.duration.seconds`, `.` < `_`)
+    // first, followed by the two HA-deduped `http_requests_total` chunks with equal `series_id`.
+    assert_eq!(names.value(0), "http.server.duration.seconds");
+    assert_eq!(names.value(1), "http_requests_total");
+    assert_eq!(names.value(2), "http_requests_total");
+    assert_eq!(series_ids.value(1), series_ids.value(2));
+    assert_ne!(series_ids.value(0), series_ids.value(1));
+
     let mut actual_rows = Vec::new();
     for row_idx in 0..batch.num_rows() {
-        let mut labels = BTreeMap::new();
+        let mut hot_seen = BTreeMap::new();
         if let Some(typed) = typed_struct
             && !typed.is_null(row_idx)
         {
@@ -112,10 +145,11 @@ fn assert_matches_expected(
                     && !sv.is_null(row_idx)
                     && !sv.value(row_idx).is_empty()
                 {
-                    labels.insert(key.clone(), sv.value(row_idx).to_owned());
+                    hot_seen.insert(key.clone(), sv.value(row_idx).to_owned());
                 }
             }
         }
+        let mut residual_seen = BTreeMap::new();
         if !residual_val.is_null(row_idx) {
             let v = Variant::try_new(metadata.value(row_idx), residual_val.value(row_idx)).unwrap();
             if let Some(obj) = v.as_object() {
@@ -123,14 +157,48 @@ fn assert_matches_expected(
                     if let Some(s) = val.as_string()
                         && !s.is_empty()
                     {
-                        labels.insert(k.to_owned(), s.to_owned());
+                        residual_seen.insert(k.to_owned(), s.to_owned());
                     }
                 }
             }
         }
 
+        // Verify hot-vs-residual shredding placement and replica stripping per row.
+        assert!(!hot_seen.contains_key("replica"));
+        assert!(!residual_seen.contains_key("replica"));
+        if row_idx == 0 {
+            assert!(hot_seen.is_empty());
+            assert_eq!(
+                residual_seen,
+                BTreeMap::from([
+                    ("env".to_owned(), "prod".to_owned()),
+                    ("service.name".to_owned(), "checkout-π".to_owned()),
+                ])
+            );
+        } else {
+            assert_eq!(
+                hot_seen,
+                BTreeMap::from([("job".to_owned(), "api".to_owned())])
+            );
+            assert_eq!(
+                residual_seen,
+                BTreeMap::from([
+                    ("method".to_owned(), "GET".to_owned()),
+                    ("status".to_owned(), "200".to_owned()),
+                ])
+            );
+        }
+        let mut labels = hot_seen;
+        labels.extend(residual_seen);
+
         let start = offsets[row_idx] as usize;
         let end = offsets[row_idx + 1] as usize;
+        assert_eq!(end - start, 2, "row {row_idx} sample count");
+        // Samples inside each chunk row must be sorted strictly chronologically and match min/max.
+        assert!(timestamps.value(start) < timestamps.value(start + 1));
+        assert_eq!(min_ts_col.value(row_idx), timestamps.value(start));
+        assert_eq!(max_ts_col.value(row_idx), timestamps.value(end - 1));
+
         for i in start..end {
             let val = values.value(i);
             actual_rows.push(FlattenedRow {
@@ -144,49 +212,19 @@ fn assert_matches_expected(
         }
     }
 
+    // Compare in exact emitted chunk order without re-sorting actual_rows:
+    // row 0 = expected[4..6] (UTF-8 metric), row 1 = expected[0..2], row 2 = [expected[3], expected[2]]
+    // (out-of-order samples in Series 1 sorted chronologically to [1700000000000, 1700000030000]).
+    let expected_order = [4, 5, 0, 1, 3, 2];
     assert_eq!(actual_rows.len(), expected.rows.len());
-
-    // Canonical sort order places the 4 HA-deduped `http_requests_total` rows first (same
-    // `series_id`), followed by the 2 UTF-8 metric rows (distinct `series_id`).
-    let mut exp_sorted: Vec<&ExpectedRow> = expected.rows.iter().collect();
-    exp_sorted.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
-            .then_with(|| a.value_bits.cmp(&b.value_bits))
-    });
-    actual_rows.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
-            .then_with(|| a.value_bits.cmp(&b.value_bits))
-    });
-
-    for (idx, (act, exp)) in actual_rows.iter().zip(&exp_sorted).enumerate() {
-        assert_eq!(act.name, exp.name, "row {idx} name");
-        assert_eq!(act.timestamp_ms, exp.timestamp_ms, "row {idx} timestamp");
-        assert_eq!(act.value_bits, exp.value_bits, "row {idx} value bits");
-        assert_eq!(act.stale_nan, exp.stale_nan, "row {idx} stale_nan");
-        assert_eq!(act.labels, exp.labels, "row {idx} labels");
+    for (idx, (act, &exp_idx)) in actual_rows.iter().zip(&expected_order).enumerate() {
+        let exp = &expected.rows[exp_idx];
+        assert_eq!(act.name, exp.name, "sample {idx} name");
+        assert_eq!(act.timestamp_ms, exp.timestamp_ms, "sample {idx} timestamp");
+        assert_eq!(act.value_bits, exp.value_bits, "sample {idx} value bits");
+        assert_eq!(act.stale_nan, exp.stale_nan, "sample {idx} stale_nan");
+        assert_eq!(act.labels, exp.labels, "sample {idx} labels");
     }
-
-    // Verify all 4 HA-replica rows share one series_id and differ from the UTF-8 series.
-    let http_ids: Vec<u64> = actual_rows
-        .iter()
-        .filter(|r| r.name == "http_requests_total")
-        .map(|r| r.series_id)
-        .collect();
-    assert_eq!(http_ids.len(), 4);
-    assert!(http_ids.iter().all(|&id| id == http_ids[0]));
-
-    let utf8_ids: Vec<u64> = actual_rows
-        .iter()
-        .filter(|r| r.name != "http_requests_total")
-        .map(|r| r.series_id)
-        .collect();
-    assert_eq!(utf8_ids.len(), 2);
-    assert_eq!(utf8_ids[0], utf8_ids[1]);
-    assert_ne!(http_ids[0], utf8_ids[0]);
 }
 
 #[test]
@@ -194,6 +232,7 @@ fn decodes_go_rw2_fixtures_snappy_and_zstd() {
     let dir = fixture_dir();
     let expected: ExpectedFixture =
         serde_json::from_slice(&std::fs::read(dir.join("expected.json")).unwrap()).unwrap();
+    let raw_pb = std::fs::read(dir.join("basic.pb")).unwrap();
     let snappy_bytes = std::fs::read(dir.join("basic.snappy.bin")).unwrap();
     let zstd_bytes = std::fs::read(dir.join("basic.zstd.bin")).unwrap();
 
@@ -208,11 +247,14 @@ fn decodes_go_rw2_fixtures_snappy_and_zstd() {
         .unwrap();
     assert_matches_expected(&snappy_out, &expected, &ingest_cfg);
 
-    // Reuse the same decoder instance for zstd to verify scratch buffer resets cleanly.
+    // Reuse the same decoder instance for zstd and raw protobuf to verify clean buffer resets.
     let zstd_out = decoder
         .decode_http(RW2_CONTENT_TYPE, ["zstd"], &zstd_bytes)
         .unwrap();
     assert_matches_expected(&zstd_out, &expected, &ingest_cfg);
+
+    let raw_out = decoder.decode_protobuf(&raw_pb).unwrap();
+    assert_matches_expected(&raw_out, &expected, &ingest_cfg);
 }
 
 #[test]
