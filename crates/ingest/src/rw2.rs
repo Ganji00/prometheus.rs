@@ -25,20 +25,20 @@ use crate::proto::write_v2;
 use crate::schema::{IngestBatch, IngestConfig, IngestStats};
 
 /// HTTP response header reporting written float samples per Remote Write 2.0.
-pub const HEADER_WRITTEN_SAMPLES: &str = "X-Prometheus-Remote-Write-Written-Samples";
+pub const HEADER_WRITTEN_SAMPLES: &str = "X-Prometheus-Remote-Write-Samples-Written";
 /// HTTP response header reporting written native histograms per Remote Write 2.0.
-pub const HEADER_WRITTEN_HISTOGRAMS: &str = "X-Prometheus-Remote-Write-Written-Histograms";
+pub const HEADER_WRITTEN_HISTOGRAMS: &str = "X-Prometheus-Remote-Write-Histograms-Written";
 /// HTTP response header reporting written exemplars per Remote Write 2.0.
-pub const HEADER_WRITTEN_EXEMPLARS: &str = "X-Prometheus-Remote-Write-Written-Exemplars";
+pub const HEADER_WRITTEN_EXEMPLARS: &str = "X-Prometheus-Remote-Write-Exemplars-Written";
 
 /// Standard Remote Write 2.0 response accounting headers derived from [`IngestStats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rw2ResponseHeaders {
-    /// Count written to `X-Prometheus-Remote-Write-Written-Samples`.
+    /// Count written to `X-Prometheus-Remote-Write-Samples-Written`.
     pub written_samples: u64,
-    /// Count written to `X-Prometheus-Remote-Write-Written-Histograms`.
+    /// Count written to `X-Prometheus-Remote-Write-Histograms-Written`.
     pub written_histograms: u64,
-    /// Count written to `X-Prometheus-Remote-Write-Written-Exemplars`.
+    /// Count written to `X-Prometheus-Remote-Write-Exemplars-Written`.
     pub written_exemplars: u64,
 }
 
