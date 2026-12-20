@@ -196,13 +196,13 @@ async fn create_temp_sibling(path: &Path) -> std::io::Result<(tokio::fs::File, P
     ))
 }
 
-/// Merges multiple disjoint-label `.vortex` buffers sharing the exact same fixed `hot_variant`
-/// Arrow schema into one combined `.vortex` buffer without schema unification or Variant
-/// re-shredding.
+/// Concatenates multiple `.vortex` buffers sharing the exact same fixed `hot_variant` Arrow schema
+/// into one combined `.vortex` buffer without schema unification or Variant re-shredding.
 ///
-/// Callers must pass `shards` in non-overlapping canonical sort order
-/// `(__name__ ASC, [hot_labels ASC], series_id ASC, min_ts ASC)` if the merged output must remain
-/// globally sorted. Returns the merged `.vortex` bytes and the total number of merged chunk rows.
+/// This function does not sort-merge or deduplicate rows; callers must pass `shards` in
+/// non-overlapping canonical sort-key order `(__name__ ASC, [hot_labels ASC], series_id ASC,
+/// min_ts ASC)` if the merged output must remain globally sorted. Returns the merged `.vortex`
+/// bytes and the total number of merged chunk rows.
 pub async fn merge_disjoint(
     session: &VortexSession,
     shards: &[(ByteBuffer, SchemaRef)],
@@ -218,11 +218,23 @@ pub async fn merge_disjoint(
     let target_hot = validate_schema(target_schema.as_ref())?;
 
     let mut all_batches = Vec::with_capacity(shards.len());
-    for (bytes, schema) in shards {
+    for (idx, (bytes, schema)) in shards.iter().enumerate() {
         let hot = validate_schema(schema.as_ref())?;
-        if hot != target_hot || schema.fields() != target_schema.fields() {
+        if hot != target_hot {
             return Err(Error::InvalidMerge(format!(
-                "shard schema (hot labels {hot:?}) does not match target (hot labels {target_hot:?})"
+                "shard {idx} hot labels {hot:?} do not match target {target_hot:?}"
+            )));
+        }
+        if schema.fields() != target_schema.fields() {
+            return Err(Error::InvalidMerge(format!(
+                "shard {idx} Arrow schema fields do not match target schema"
+            )));
+        }
+        if schema.metadata() != target_schema.metadata() {
+            return Err(Error::InvalidMerge(format!(
+                "shard {idx} Arrow schema metadata {:?} does not match target {:?}",
+                schema.metadata(),
+                target_schema.metadata()
             )));
         }
         let file = open_vortex_buffer(session, bytes.clone())?;
