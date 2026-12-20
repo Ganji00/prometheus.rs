@@ -112,6 +112,7 @@ fn main() {
 
     for &(num_series, samples_per_series) in &[(100usize, 1usize), (1_000, 1), (1_000, 4)] {
         let raw = build_synthetic_rw2_payload(num_series, samples_per_series);
+        let raw_len = raw.len() as u64;
         let snappy = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
         let zstd = ruzstd::encoding::compress_to_vec(
             raw.as_slice(),
@@ -133,7 +134,14 @@ fn main() {
                         .unwrap(),
                 );
                 let mut decoder = Rw2Decoder::new(cfg);
-                b.set_bytes(payload.len() as u64);
+                // Warm reusable scratch buffers once so timed iterations measure steady-state cost.
+                black_box(
+                    decoder
+                        .decode_compressed(encoding, black_box(&payload))
+                        .unwrap(),
+                );
+                // Measure throughput in decoded protobuf bytes so snappy and zstd MB/s are comparable.
+                b.set_bytes(raw_len);
                 b.report_allocs();
                 while b.keep_running() {
                     let out = decoder
@@ -142,6 +150,7 @@ fn main() {
                     black_box(out);
                 }
                 b.report_metric(total_samples, "samples/op");
+                b.report_metric(payload.len() as f64, "wire-B/op");
             });
         }
     }
