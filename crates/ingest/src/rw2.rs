@@ -255,10 +255,12 @@ impl Rw2Decoder {
                 }),
                 ts.samples.iter().map(|s| Sample::new(s.timestamp, s.value)),
             )?;
-            stats.written_samples += ts.samples.len() as u64;
         }
 
         let built = builder.finish()?;
+        // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
+        // identical timestamps within a series.
+        stats.written_samples = built.meta.sample_count;
         Ok(IngestBatch {
             batch: built.batch,
             meta: built.meta,
@@ -618,5 +620,39 @@ mod tests {
                 .http_status_code(),
             400
         );
+    }
+
+    #[test]
+    fn written_samples_matches_deduplicated_sample_count() {
+        let req = make_req(
+            &["", "__name__", "up", "job", "api"],
+            vec![write_v2::TimeSeries {
+                labels_refs: vec![1, 2, 3, 4],
+                samples: vec![
+                    write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1_000,
+                        start_timestamp: 0,
+                    },
+                    write_v2::Sample {
+                        value: 2.0,
+                        timestamp: 1_000,
+                        start_timestamp: 0,
+                    },
+                ],
+                ..Default::default()
+            }],
+        );
+        let mut decoder = Rw2Decoder::default();
+        let out = decoder.decode_request(&req).unwrap();
+        assert_eq!(out.stats.written_samples, 1);
+        assert_eq!(out.meta.sample_count, 1);
+        let samples = out.batch.column(5).as_list::<i32>();
+        let values = samples
+            .values()
+            .as_struct()
+            .column(1)
+            .as_primitive::<Float64Type>();
+        assert_eq!(values.values(), &[2.0]);
     }
 }
