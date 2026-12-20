@@ -13,7 +13,7 @@
 
 //! Canonical `chunk_hot_variant_v1` `RecordBatch` builder with sort-order enforcement.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -22,16 +22,12 @@ use arrow_array::builder::{
 };
 use arrow_array::{ArrayRef, ListArray, RecordBatch, StructArray};
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
-use arrow_schema::{DataType, Field, Fields, Schema};
-use parquet_variant::VariantBuilderExt;
-use parquet_variant_compute::{VariantArray, VariantArrayBuilder, shred_variant};
 
+use crate::labels::{RowLabels, build_labels_column};
+use crate::schema::sample_item_field;
 use crate::{
-    ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME,
-    COL_SERIES_ID, ColumnBounds, Error, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS,
-    META_LAYOUT, META_SCHEMA_VERSION, PARQUET_VARIANT_EXT_NAME, Result, SCHEMA_VERSION,
-    SchemaConfig, compute_series_id, histogram_field, sample_struct_fields, samples_list_field,
-    timestamp_ms_type,
+    COL_LABELS, COL_NAME, ColumnBounds, Error, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, Result,
+    SCHEMA_VERSION, SchemaConfig, compute_series_id, hot_variant_schema, sample_struct_fields,
 };
 
 /// A single `(timestamp_ms, value)` float64 sample.
@@ -215,7 +211,6 @@ impl ChunkBatchBuilder {
         let mut sid_b = UInt64Builder::with_capacity(num_rows);
         let mut min_ts_b = TimestampMillisecondBuilder::with_capacity(num_rows);
         let mut max_ts_b = TimestampMillisecondBuilder::with_capacity(num_rows);
-        let mut vb = VariantArrayBuilder::new(num_rows);
         let mut sample_ts_b = TimestampMillisecondBuilder::with_capacity(total_samples);
         let mut sample_val_b = Float64Builder::with_capacity(total_samples);
         let mut offsets = Vec::with_capacity(num_rows + 1);
@@ -225,8 +220,9 @@ impl ChunkBatchBuilder {
 
         let mut file_min_ts = i64::MAX;
         let mut file_max_ts = i64::MIN;
-        let mut metric_names = BTreeSet::new();
-        let mut hot_label_bounds: BTreeMap<String, ColumnBounds> = BTreeMap::new();
+        let mut metric_names: Vec<String> = Vec::new();
+        // Aligned with `config.hot_labels()`; `None` when no row has the label.
+        let mut hot_bounds: Vec<Option<ColumnBounds>> = vec![None; self.config.hot_labels().len()];
 
         for chunk in &self.chunks {
             name_b.append_value(&chunk.name);
@@ -236,22 +232,20 @@ impl ChunkBatchBuilder {
 
             file_min_ts = file_min_ts.min(chunk.min_ts);
             file_max_ts = file_max_ts.max(chunk.max_ts);
-            metric_names.insert(chunk.name.clone());
+            // Chunks are sorted by name, so equal names are adjacent.
+            if metric_names.last() != Some(&chunk.name) {
+                metric_names.push(chunk.name.clone());
+            }
 
-            for (hot_key, hot_val) in self.config.hot_labels().iter().zip(&chunk.hot_values) {
-                if !hot_val.is_empty() {
-                    hot_label_bounds
-                        .entry(hot_key.clone())
-                        .and_modify(|b| b.observe(hot_val))
-                        .or_insert_with(|| ColumnBounds::single(hot_val));
+            for (bounds, hot_val) in hot_bounds.iter_mut().zip(&chunk.hot_values) {
+                if hot_val.is_empty() {
+                    continue;
+                }
+                match bounds {
+                    Some(b) => b.observe(hot_val),
+                    None => *bounds = Some(ColumnBounds::single(hot_val)),
                 }
             }
-
-            let mut obj = vb.new_object();
-            for (k, v) in &chunk.all_labels {
-                obj.insert(k.as_str(), v.as_str());
-            }
-            obj.finish();
 
             for s in &chunk.samples {
                 sample_ts_b.append_value(s.timestamp_ms);
@@ -263,9 +257,20 @@ impl ChunkBatchBuilder {
             offsets.push(next_offset);
         }
 
-        let unshredded: VariantArray = vb.build();
-        let (labels_field, labels_col) =
-            build_shredded_labels(unshredded, self.config.hot_labels())?;
+        let schema = hot_variant_schema(&self.config);
+        let row_labels: Vec<RowLabels<'_>> = self
+            .chunks
+            .iter()
+            .map(|chunk| RowLabels {
+                hot_values: &chunk.hot_values,
+                all_labels: &chunk.all_labels,
+            })
+            .collect();
+        let labels_col = build_labels_column(
+            schema.field_with_name(COL_LABELS)?,
+            self.config.hot_labels(),
+            &row_labels,
+        )?;
 
         let sample_struct = StructArray::try_new(
             sample_struct_fields(),
@@ -276,36 +281,11 @@ impl ChunkBatchBuilder {
             None,
         )?;
         let samples_col = ListArray::try_new(
-            Arc::new(Field::new(
-                "item",
-                DataType::Struct(sample_struct_fields()),
-                false,
-            )),
+            Arc::new(sample_item_field()),
             OffsetBuffer::new(ScalarBuffer::from(offsets)),
             Arc::new(sample_struct),
             None,
         )?;
-
-        let fields = vec![
-            Field::new(COL_NAME, DataType::Utf8View, false),
-            Field::new(COL_SERIES_ID, DataType::UInt64, false),
-            Field::new(COL_MIN_TS, timestamp_ms_type(), false),
-            Field::new(COL_MAX_TS, timestamp_ms_type(), false),
-            labels_field,
-            samples_list_field(),
-            histogram_field(),
-        ];
-        let mut metadata = HashMap::with_capacity(3);
-        metadata.insert(META_SCHEMA_VERSION.to_owned(), SCHEMA_VERSION.to_owned());
-        metadata.insert(
-            META_LAYOUT.to_owned(),
-            LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
-        );
-        metadata.insert(
-            META_HOT_LABELS.to_owned(),
-            self.config.hot_labels().join(","),
-        );
-        let schema = Arc::new(Schema::new_with_metadata(fields, metadata));
 
         let batch = RecordBatch::try_new(
             schema,
@@ -326,8 +306,14 @@ impl ChunkBatchBuilder {
             row_count: num_rows as u64,
             sample_count: total_samples as u64,
             size_bytes: 0,
-            metric_names: metric_names.into_iter().collect(),
-            hot_label_bounds,
+            metric_names,
+            hot_label_bounds: self
+                .config
+                .hot_labels()
+                .iter()
+                .zip(hot_bounds)
+                .filter_map(|(label, bounds)| Some((label.clone(), bounds?)))
+                .collect(),
             schema_version: SCHEMA_VERSION.to_owned(),
             layout: LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
             hot_labels: self.config.hot_labels().to_vec(),
@@ -335,33 +321,6 @@ impl ChunkBatchBuilder {
 
         Ok(BuiltBatch { batch, meta })
     }
-}
-
-fn build_shredded_labels(
-    unshredded: VariantArray,
-    hot_labels: &[String],
-) -> Result<(Field, ArrayRef)> {
-    let variant = if hot_labels.is_empty() {
-        unshredded
-    } else {
-        let shred_fields: Fields = hot_labels
-            .iter()
-            .map(|k| Field::new(k, DataType::Utf8View, true))
-            .collect();
-        shred_variant(&unshredded, &DataType::Struct(shred_fields))?
-    };
-
-    // Stamp canonical Parquet Variant extension metadata so Vortex imports the column natively.
-    let mut field = variant.field(COL_LABELS);
-    let mut meta: HashMap<String, String> = field.metadata().clone().into();
-    meta.insert(
-        ARROW_EXT_NAME_KEY.to_owned(),
-        PARQUET_VARIANT_EXT_NAME.to_owned(),
-    );
-    meta.entry(ARROW_EXT_META_KEY.to_owned()).or_default();
-    field = field.with_metadata(meta);
-
-    Ok((field, Arc::new(variant.into_inner())))
 }
 
 #[cfg(test)]

@@ -70,15 +70,16 @@ pub fn sample_struct_fields() -> Fields {
     ])
 }
 
+/// Non-null list element field of [`COL_SAMPLES`].
+pub(crate) fn sample_item_field() -> Field {
+    Field::new("item", DataType::Struct(sample_struct_fields()), false)
+}
+
 /// Canonical `samples: List<Struct<timestamp: Timestamp(ms), value: Float64>>` field.
 pub fn samples_list_field() -> Field {
     Field::new(
         COL_SAMPLES,
-        DataType::List(Arc::new(Field::new(
-            "item",
-            DataType::Struct(sample_struct_fields()),
-            false,
-        ))),
+        DataType::List(Arc::new(sample_item_field())),
         false,
     )
 }

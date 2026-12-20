@@ -19,5 +19,12 @@ parquet-variant-compute = { workspace = true }
 thiserror = { workspace = true }
 xxhash-rust = { workspace = true }
 
+[dev-dependencies]
+benchfmt = { workspace = true }
+
+[[bench]]
+name = "builder"
+harness = false
+
 [lints]
 workspace = true
