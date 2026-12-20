@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 arrow-array.workspace = true
-arrow-schema.workspace = true
 prometheus-schema.workspace = true
 prost.workspace = true
 ruzstd.workspace = true

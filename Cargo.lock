@@ -3159,7 +3159,6 @@ name = "prometheus-ingest"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
- "arrow-schema",
  "benchfmt",
  "parquet-variant",
  "parquet-variant-compute",

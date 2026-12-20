@@ -49,10 +49,6 @@ pub enum IngestError {
     /// Canonical schema or batch construction error from [`prometheus_schema`].
     #[error("schema error: {0}")]
     Schema(#[from] prometheus_schema::Error),
-
-    /// Building an Apache Arrow array or `RecordBatch` failed.
-    #[error("arrow error: {0}")]
-    Arrow(#[from] arrow_schema::ArrowError),
 }
 
 impl IngestError {
@@ -64,7 +60,7 @@ impl IngestError {
             Self::PayloadTooLarge { .. } => 413,
             Self::Decompress(_) | Self::ProtoDecode(_) | Self::InvalidRequest(_) => 400,
             Self::Schema(prometheus_schema::Error::InvalidData(_)) => 400,
-            Self::Schema(_) | Self::Arrow(_) => 500,
+            Self::Schema(_) => 500,
         }
     }
 }
