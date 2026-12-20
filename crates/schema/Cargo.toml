@@ -1,0 +1,23 @@
+[package]
+name = "prometheus-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Canonical columnar Arrow data model and hot-label Variant schema for Prometheus.rs"
+readme = "README.md"
+keywords = ["prometheus", "arrow", "metrics", "timeseries", "schema"]
+categories = ["data-structures", "encoding"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+parquet-variant = { workspace = true }
+parquet-variant-compute = { workspace = true }
+thiserror = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[lints]
+workspace = true
