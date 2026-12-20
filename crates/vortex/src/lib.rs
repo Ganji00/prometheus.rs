@@ -28,6 +28,7 @@ pub use writer::{merge_disjoint, write_batch_bytes, write_vortex_bytes, write_vo
 
 use thiserror::Error;
 use vortex::VortexSessionDefault;
+use vortex::io::session::RuntimeSessionExt;
 
 /// Vortex compression preset for `.vortex` file writes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,10 +52,11 @@ impl CompressionPreset {
     }
 }
 
-/// Creates a default [`VortexSession`] configured with Vortex's standard encodings and Arrow
-/// interoperability.
+/// Creates a default [`VortexSession`] configured with Vortex's standard encodings, Arrow
+/// interoperability, and lazy Tokio runtime binding so sessions can be constructed outside an
+/// active Tokio context.
 pub fn default_session() -> VortexSession {
-    VortexSession::default()
+    VortexSession::default().with_tokio()
 }
 
 /// Errors returned by Vortex storage operations.
