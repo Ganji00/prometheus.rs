@@ -20,13 +20,14 @@
 
 mod builder;
 mod config;
+mod label_store;
 mod labels;
 mod meta;
 mod schema;
 mod series_id;
 mod stale;
 
-pub use builder::{BuiltBatch, ChunkBatchBuilder, Sample};
+pub use builder::{BuiltBatch, ChunkBatchBuilder, Sample, SortedBatches};
 pub use config::{DEFAULT_HOT_LABELS, SchemaConfig};
 pub use meta::{ColumnBounds, FileMeta};
 pub use schema::{

@@ -28,23 +28,12 @@ use parquet_variant::{
     WritableMetadataBuilder,
 };
 
+use crate::label_store::LabelSet;
 use crate::{Error, Result};
 
-/// Labels of one row, borrowed from a pending chunk.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RowLabels<'a> {
-    /// Values aligned with the configured hot labels (empty string when absent).
-    pub(crate) hot_values: &'a [String],
-    /// All non-empty labels (excluding `__name__`), sorted by unique key.
-    pub(crate) all_labels: &'a [(String, String)],
-}
-
-/// Builds the array for `field`, which must come from `labels_variant_field(hot_labels)`.
-pub(crate) fn build_labels_column(
-    field: &Field,
-    hot_labels: &[String],
-    rows: &[RowLabels<'_>],
-) -> Result<ArrayRef> {
+/// Builds the array for `field`, which must come from `labels_variant_field` with the hot labels the
+/// `rows` were stored with.
+pub(crate) fn build_labels_column(field: &Field, rows: &[LabelSet<'_>]) -> Result<ArrayRef> {
     let DataType::Struct(fields) = field.data_type() else {
         return Err(Error::InvalidSchema(
             "`labels` must be a Variant Struct".to_owned(),
@@ -53,7 +42,7 @@ pub(crate) fn build_labels_column(
     let metadata = MetadataColumn::build(rows)?;
     let mut columns = vec![
         Arc::new(metadata.to_array()?) as ArrayRef,
-        Arc::new(build_residual_values(&metadata, hot_labels, rows)?) as ArrayRef,
+        Arc::new(build_residual_values(&metadata, rows)?) as ArrayRef,
     ];
     if let Some((_, typed_field)) = fields.find("typed_value") {
         let DataType::Struct(hot_fields) = typed_field.data_type() else {
@@ -82,7 +71,7 @@ struct MetadataColumn {
 }
 
 impl MetadataColumn {
-    fn build(rows: &[RowLabels<'_>]) -> Result<Self> {
+    fn build(rows: &[LabelSet<'_>]) -> Result<Self> {
         let mut writer = WritableMetadataBuilder::default();
         let mut ends = Vec::new();
         let mut row_dicts: Vec<usize> = Vec::with_capacity(rows.len());
@@ -91,12 +80,12 @@ impl MetadataColumn {
 
         for (i, row) in rows.iter().enumerate() {
             // Sorted rows mostly repeat the label names of the row above, so skip hashing then.
-            if i > 0 && same_names(rows[i - 1].all_labels, row.all_labels) {
+            if i > 0 && row.same_names(rows[i - 1]) {
                 row_dicts.push(row_dicts[i - 1]);
                 continue;
             }
             names.clear();
-            names.extend(row.all_labels.iter().map(|(k, _)| k.as_str()));
+            names.extend(row.names());
             let dict = match dict_by_names.get(names.as_slice()) {
                 Some(&dict) => dict,
                 None => {
@@ -164,17 +153,12 @@ fn check_view_buffer_len(what: &str, len: usize) -> Result<()> {
     Ok(())
 }
 
-fn same_names(a: &[(String, String)], b: &[(String, String)]) -> bool {
-    a.iter().map(|(k, _)| k).eq(b.iter().map(|(k, _)| k))
-}
-
 /// Encodes labels that are not shredded as one Variant object per row.
 ///
 /// When shredding, rows without such labels are null.
 fn build_residual_values(
     metadata: &MetadataColumn,
-    hot_labels: &[String],
-    rows: &[RowLabels<'_>],
+    rows: &[LabelSet<'_>],
 ) -> Result<BinaryViewArray> {
     let dicts = metadata
         .dicts()
@@ -187,8 +171,7 @@ fn build_residual_values(
     let mut ends = Vec::with_capacity(rows.len());
     let mut nulls = NullBufferBuilder::new(rows.len());
     for (row, &dict) in rows.iter().zip(&metadata.row_dicts) {
-        let num_hot = row.hot_values.iter().filter(|v| !v.is_empty()).count();
-        if !hot_labels.is_empty() && num_hot == row.all_labels.len() {
+        if row.is_shredded() && row.all_hot() {
             ends.push(values.offset());
             nulls.append_null();
             continue;
@@ -198,10 +181,8 @@ fn build_residual_values(
         let mut object = ObjectBuilder::new(ParentState::variant(&mut values, &mut names), false);
         // The dictionary holds exactly this row's label names in order. Passing its own strings
         // lets the builder resolve field IDs without hashing.
-        for (name, (_, value)) in dict.iter().zip(row.all_labels) {
-            if !hot_labels.iter().any(|hot| hot == name) {
-                object.try_insert(name, value.as_str())?;
-            }
+        for (i, value) in row.residual() {
+            object.try_insert(&dict[i], value)?;
         }
         object.finish();
         check_view_buffer_len("labels that are not shredded", values.offset())?;
@@ -222,7 +203,7 @@ fn build_residual_values(
 }
 
 /// Builds `typed_value`: one `{value, typed_value}` struct per hot label.
-fn build_hot_values(hot_fields: &Fields, rows: &[RowLabels<'_>]) -> Result<ArrayRef> {
+fn build_hot_values(hot_fields: &Fields, rows: &[LabelSet<'_>]) -> Result<ArrayRef> {
     // Label values are always strings, so the binary fallback is null in every row. Share one array.
     let fallback: ArrayRef = Arc::new(BinaryViewArray::new_null(rows.len()));
     let columns = hot_fields
@@ -237,8 +218,7 @@ fn build_hot_values(hot_fields: &Fields, rows: &[RowLabels<'_>]) -> Result<Array
             };
             let mut typed = StringViewBuilder::with_capacity(rows.len());
             for row in rows {
-                let value = row.hot_values[i].as_str();
-                typed.append_option((!value.is_empty()).then_some(value));
+                typed.append_option(row.hot_value(i));
             }
             let columns = vec![Arc::clone(&fallback), Arc::new(typed.finish()) as ArrayRef];
             let array = StructArray::try_new(fields.clone(), columns, None)?;
@@ -259,6 +239,7 @@ mod tests {
     use parquet_variant_compute::{VariantArrayBuilder, shred_variant};
 
     use super::*;
+    use crate::label_store::LabelStore;
     use crate::schema::labels_variant_field;
 
     type Labels = Vec<(String, String)>;
@@ -271,29 +252,13 @@ mod tests {
     }
 
     fn build(hot_labels: &[String], label_sets: &[Labels]) -> ArrayRef {
-        let hot_values: Vec<Vec<String>> = label_sets
-            .iter()
-            .map(|set| {
-                hot_labels
-                    .iter()
-                    .map(|hot| {
-                        set.iter()
-                            .find(|(k, _)| k == hot)
-                            .map(|(_, v)| v.clone())
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .collect();
-        let rows: Vec<RowLabels<'_>> = label_sets
-            .iter()
-            .zip(&hot_values)
-            .map(|(all_labels, hot_values)| RowLabels {
-                hot_values,
-                all_labels,
-            })
-            .collect();
-        build_labels_column(&labels_variant_field(hot_labels), hot_labels, &rows).unwrap()
+        let mut store = LabelStore::default();
+        for set in label_sets {
+            let labels = set.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+            store.push("m", labels, hot_labels);
+        }
+        let rows: Vec<LabelSet<'_>> = (0..label_sets.len()).map(|i| store.labels(i)).collect();
+        build_labels_column(&labels_variant_field(hot_labels), &rows).unwrap()
     }
 
     /// Reference implementation: encode every label, then shred with `parquet-variant-compute`.

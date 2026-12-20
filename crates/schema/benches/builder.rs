@@ -28,6 +28,7 @@ static ALLOC: CountingAlloc = CountingAlloc::new();
 
 const NUM_SERIES: usize = 10_000;
 const NUM_METRICS: usize = 50;
+const MAX_SAMPLES_PER_BATCH: usize = 512 * 1024;
 
 struct Series {
     name: String,
@@ -116,10 +117,9 @@ fn main() {
             .collect();
         let bytes = input_bytes(series, num_samples);
 
-        // `finish` consumes the builder, so `op=build` includes pushing. Subtract `op=push` to
-        // estimate `finish` alone.
-        for finish in [false, true] {
-            let op = if finish { "build" } else { "push" };
+        // Finishing consumes the builder, so `op=build` and `op=build_batches` include pushing.
+        // Subtract `op=push` to estimate finishing alone.
+        for op in ["push", "build", "build_batches"] {
             let config = config.clone();
             let samples = samples.clone();
             suite = suite.bench(format!("ChunkBatchBuilder/case={case}/op={op}"), move |b| {
@@ -128,10 +128,22 @@ fn main() {
                 b.reset_timer();
                 while b.keep_running() {
                     let builder = push_all(&config, series, &samples);
-                    if finish {
-                        black_box(builder.finish().expect("finish batch"));
-                    } else {
-                        black_box(builder);
+                    match op {
+                        "push" => {
+                            black_box(builder);
+                        }
+                        "build" => {
+                            black_box(builder.finish().expect("finish batch"));
+                        }
+                        _ => {
+                            let (meta, batches) = builder
+                                .finish_batches(MAX_SAMPLES_PER_BATCH)
+                                .expect("finish batches");
+                            black_box(meta);
+                            for batch in batches {
+                                black_box(batch.expect("build batch"));
+                            }
+                        }
                     }
                 }
             });
