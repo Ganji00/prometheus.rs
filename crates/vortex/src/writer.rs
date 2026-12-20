@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Local `.vortex` writer and zero-unification disjoint L0 merge helpers.
+//! Local `.vortex` writer and zero-unification disjoint merge helpers.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,21 +104,21 @@ pub async fn write_vortex_file(
     Ok(meta)
 }
 
-/// Merges multiple disjoint-label L0 `.vortex` buffers sharing the exact same fixed `hot_variant`
+/// Merges multiple disjoint-label `.vortex` buffers sharing the exact same fixed `hot_variant`
 /// Arrow schema into one combined `.vortex` buffer without schema unification or Variant
 /// re-shredding.
 ///
 /// Callers must pass `shards` in non-overlapping canonical sort order
 /// `(__name__ ASC, [hot_labels ASC], series_id ASC, min_ts ASC)` if the merged output must remain
 /// globally sorted. Returns the merged `.vortex` bytes and the total number of merged chunk rows.
-pub async fn merge_disjoint_l0(
+pub async fn merge_disjoint(
     session: &VortexSession,
     shards: &[(ByteBuffer, SchemaRef)],
     preset: CompressionPreset,
 ) -> Result<(ByteBuffer, usize)> {
     if shards.is_empty() {
         return Err(Error::InvalidMerge(
-            "at least one L0 shard is required".to_owned(),
+            "at least one shard is required".to_owned(),
         ));
     }
 

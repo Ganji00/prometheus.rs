@@ -24,7 +24,7 @@ pub use reader::{open_vortex_buffer, open_vortex_file, read_all_batches};
 pub use vortex::buffer::ByteBuffer;
 pub use vortex::file::VortexFile;
 pub use vortex::session::VortexSession;
-pub use writer::{merge_disjoint_l0, write_batch_bytes, write_vortex_bytes, write_vortex_file};
+pub use writer::{merge_disjoint, write_batch_bytes, write_vortex_bytes, write_vortex_file};
 
 use thiserror::Error;
 use vortex::VortexSessionDefault;

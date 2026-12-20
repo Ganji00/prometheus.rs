@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! End-to-end tests for `prometheus-vortex` write, read, `STALE_NAN`, and disjoint L0 merge.
+//! End-to-end tests for `prometheus-vortex` write, read, `STALE_NAN`, and disjoint merge.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +27,7 @@ use prometheus_schema::{
     SchemaConfig, is_stale_nan, validate_schema,
 };
 use prometheus_vortex::{
-    CompressionPreset, VortexFile, VortexSession, default_session, merge_disjoint_l0,
+    CompressionPreset, VortexFile, VortexSession, default_session, merge_disjoint,
     open_vortex_buffer, open_vortex_file, read_all_batches, write_vortex_bytes, write_vortex_file,
 };
 
@@ -197,7 +197,7 @@ async fn stale_nan_bit_pattern_preserved_across_both_presets() {
 }
 
 #[tokio::test]
-async fn round_trip_local_file_and_disjoint_l0_merge() {
+async fn round_trip_local_file_and_disjoint_merge() {
     let session = default_session();
     let cfg = SchemaConfig::default();
 
@@ -263,7 +263,7 @@ async fn round_trip_local_file_and_disjoint_l0_merge() {
         .await
         .unwrap();
 
-    let (merged_bytes, merged_rows) = merge_disjoint_l0(
+    let (merged_bytes, merged_rows) = merge_disjoint(
         &session,
         &[
             (bytes1.clone(), built1.batch.schema()),
@@ -300,7 +300,7 @@ async fn round_trip_local_file_and_disjoint_l0_merge() {
 
     // Error paths: empty shard list and mismatched hot_labels schema.
     assert!(
-        merge_disjoint_l0(&session, &[], CompressionPreset::Compact)
+        merge_disjoint(&session, &[], CompressionPreset::Compact)
             .await
             .is_err()
     );
@@ -314,7 +314,7 @@ async fn round_trip_local_file_and_disjoint_l0_merge() {
             .await
             .unwrap();
     assert!(
-        merge_disjoint_l0(
+        merge_disjoint(
             &session,
             &[
                 (bytes1.clone(), built1.batch.schema()),
