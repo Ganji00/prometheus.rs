@@ -22,7 +22,8 @@ use crate::error::IngestError;
 
 /// Canonical `Content-Type` header value for Prometheus Remote Write 2.0 requests.
 pub const RW2_CONTENT_TYPE: &str = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
-/// `Accept-Encoding` header value advertised on 415 responses for Remote Write 2.0.
+/// `Accept-Encoding` header value advertised on 415 responses for unsupported `Content-Encoding`
+/// (unsupported `Content-Type` 415 responses advertise `Accept` instead per RW 2.0).
 pub const RW2_ACCEPT_ENCODING: &str = "snappy, zstd";
 /// Default upper bound for compressed and decompressed Remote Write 2.0 request bodies (32 MiB),
 /// matching Go Prometheus `maxRemoteWriteDecodedSize`.
@@ -47,8 +48,10 @@ pub enum Compression {
 
 /// Validates a Remote Write 2.0 `Content-Type` header.
 ///
-/// Accepts `application/x-protobuf` (ASCII case-insensitive) with a `proto` parameter equal to
-/// `io.prometheus.write.v2.Request` (optionally quoted).
+/// Mirrors Go `client_golang/exp/api/remote.ParseContentType`: accepts `application/x-protobuf`
+/// (ASCII case-insensitive) with a single `proto=io.prometheus.write.v2.Request` parameter and an
+/// optional `mode` parameter (`none`, `stateless`, or `stateless-st`), rejecting unknown, empty,
+/// malformed, or duplicate parameters with 415.
 pub fn parse_rw2_content_type(header: &str) -> Result<(), IngestError> {
     let mut parts = header.split(';');
     let media_type = parts.next().unwrap_or("").trim();
@@ -57,21 +60,27 @@ pub fn parse_rw2_content_type(header: &str) -> Result<(), IngestError> {
     }
 
     let mut proto_param: Option<&str> = None;
+    let mut mode_param: Option<&str> = None;
     for param in parts {
         let param = param.trim();
-        if param.is_empty() {
-            continue;
-        }
-        let Some((key, raw_val)) = param.split_once('=') else {
+        let Some((raw_key, raw_val)) = param.split_once('=') else {
             return Err(IngestError::UnsupportedContentType(header.to_owned()));
         };
-        if key.trim().eq_ignore_ascii_case("proto") {
-            let val = raw_val.trim();
-            let unquoted = val
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(val);
-            proto_param = Some(unquoted);
+        let key = raw_key.trim();
+        let val = unquote_media_param(raw_val.trim())
+            .ok_or_else(|| IngestError::UnsupportedContentType(header.to_owned()))?;
+        if key.eq_ignore_ascii_case("proto") {
+            if proto_param.is_some() {
+                return Err(IngestError::UnsupportedContentType(header.to_owned()));
+            }
+            proto_param = Some(val);
+        } else if key.eq_ignore_ascii_case("mode") {
+            if mode_param.is_some() || !matches!(val, "none" | "stateless" | "stateless-st") {
+                return Err(IngestError::UnsupportedContentType(header.to_owned()));
+            }
+            mode_param = Some(val);
+        } else {
+            return Err(IngestError::UnsupportedContentType(header.to_owned()));
         }
     }
 
@@ -79,6 +88,20 @@ pub fn parse_rw2_content_type(header: &str) -> Result<(), IngestError> {
         Some("io.prometheus.write.v2.Request") => Ok(()),
         _ => Err(IngestError::UnsupportedContentType(header.to_owned())),
     }
+}
+
+fn unquote_media_param(val: &str) -> Option<&str> {
+    if val.is_empty() {
+        return None;
+    }
+    if val.starts_with('"') || val.ends_with('"') {
+        let inner = val.strip_prefix('"')?.strip_suffix('"')?;
+        if inner.is_empty() || inner.contains('"') {
+            return None;
+        }
+        return Some(inner);
+    }
+    Some(val)
 }
 
 /// Parses HTTP `Content-Encoding` header values into a single [`Compression`] token.
@@ -306,18 +329,37 @@ mod tests {
 
     #[test]
     fn content_type_validation() {
-        assert!(parse_rw2_content_type(RW2_CONTENT_TYPE).is_ok());
-        assert!(
-            parse_rw2_content_type(
-                "APPLICATION/X-PROTOBUF; proto=\"io.prometheus.write.v2.Request\""
-            )
-            .is_ok()
-        );
-        assert!(
-            parse_rw2_content_type("application/x-protobuf;proto=prometheus.WriteRequest").is_err()
-        );
-        assert!(parse_rw2_content_type("application/json").is_err());
-        assert!(parse_rw2_content_type("application/x-protobuf").is_err());
+        for valid in [
+            RW2_CONTENT_TYPE,
+            "APPLICATION/X-PROTOBUF; proto=\"io.prometheus.write.v2.Request\"",
+            "application/x-protobuf; PROTO = io.prometheus.write.v2.Request; mode=none",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=stateless",
+            "application/x-protobuf;mode=\"stateless-st\";proto=io.prometheus.write.v2.Request",
+        ] {
+            assert!(
+                parse_rw2_content_type(valid).is_ok(),
+                "expected ok: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "application/json",
+            "application/x-protobuf",
+            "application/x-protobuf;proto=prometheus.WriteRequest",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request;foo=bar",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=unknown",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=",
+            "application/x-protobuf;proto=prometheus.WriteRequest;proto=io.prometheus.write.v2.Request",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=none;mode=stateless",
+            "application/x-protobuf;;proto=io.prometheus.write.v2.Request",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request;",
+            "application/x-protobuf;proto=\"io.prometheus.write.v2.Request",
+            "application/x-protobuf;proto",
+        ] {
+            let err = parse_rw2_content_type(invalid).unwrap_err();
+            assert_eq!(err.http_status_code(), 415, "expected 415: {invalid}");
+        }
     }
 
     #[test]
