@@ -100,11 +100,7 @@ pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<
     Ok(out)
 }
 
-fn validate_file_layout(
-    file: &VortexFile,
-    schema: &Schema,
-    expected_hot: &[String],
-) -> Result<()> {
+fn validate_file_layout(file: &VortexFile, schema: &Schema, expected_hot: &[String]) -> Result<()> {
     let Some(file_fields) = file.dtype().as_struct_fields_opt() else {
         return Err(SchemaError::InvalidSchema(format!(
             "vortex file root dtype must be a struct, got {}",
@@ -193,4 +189,122 @@ fn validate_chunk_hot_labels(arr: &VxArrayRef, expected_hot: &[String]) -> Resul
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::UInt32Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::UInt64Type;
+    use prometheus_schema::{COL_NAME, COL_SERIES_ID, ChunkBatchBuilder, Sample, SchemaConfig};
+    use vortex::arrow::ArrowSessionExt;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::file::{WriteOptionsSessionExt, WriteStrategyBuilder};
+
+    use super::*;
+    use crate::default_session;
+
+    #[tokio::test]
+    async fn read_all_batches_accumulates_multiple_vortex_blocks_and_preserves_metadata() {
+        let session = default_session();
+        let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+        builder
+            .push_series(
+                "metric_a",
+                [("instance", "10.0.0.1:8080")],
+                [Sample::new(1_000, 1.0)],
+            )
+            .unwrap();
+        builder
+            .push_series(
+                "metric_b",
+                [("instance", "10.0.0.2:8080")],
+                [Sample::new(2_000, 2.0)],
+            )
+            .unwrap();
+        let seed = builder.finish().unwrap();
+        let schema = seed.batch.schema();
+
+        // Build 16,384 alternating rows (2x Vortex's 8,192-row default min split span) without
+        // repeating Variant construction 16K times, and disable byte coalescing so `read_all_batches`
+        // yields multiple Arrow `RecordBatch`es.
+        const TOTAL_ROWS: usize = 16_384;
+        let indices = UInt32Array::from_iter_values((0..TOTAL_ROWS).map(|i| (i % 2) as u32));
+        let large_batch = arrow_select::take::take_record_batch(&seed.batch, &indices).unwrap();
+
+        let arr = session
+            .arrow()
+            .from_arrow_record_batch(large_batch, schema.as_ref())
+            .unwrap();
+        let strat = WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(8_192)
+            .with_data_block_target_bytes(None)
+            .build();
+        let mut buf = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_strategy(strat)
+            .write(&mut buf, arr.to_array_stream())
+            .await
+            .unwrap();
+
+        let file = open_vortex_buffer(&session, buf.freeze()).unwrap();
+        let batches = read_all_batches(&file, schema.as_ref()).await.unwrap();
+        assert!(
+            batches.len() > 1,
+            "expected multiple Arrow batches for {TOTAL_ROWS} rows, got {}",
+            batches.len()
+        );
+
+        let mut seen = 0usize;
+        for batch in &batches {
+            assert_eq!(batch.schema().as_ref(), schema.as_ref());
+            let names = batch.column_by_name(COL_NAME).unwrap().as_string_view();
+            let sids = batch
+                .column_by_name(COL_SERIES_ID)
+                .unwrap()
+                .as_primitive::<UInt64Type>();
+            for r in 0..batch.num_rows() {
+                let expected_name = if (seen + r).is_multiple_of(2) {
+                    "metric_a"
+                } else {
+                    "metric_b"
+                };
+                assert_eq!(names.value(r), expected_name);
+                assert_ne!(sids.value(r), 0);
+            }
+            seen += batch.num_rows();
+        }
+        assert_eq!(seen, TOTAL_ROWS);
+    }
+
+    #[tokio::test]
+    async fn read_all_batches_rejects_null_root_struct_rows_without_panicking() {
+        let session = default_session();
+        let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+        builder
+            .push_series("up", [("job", "api")], [Sample::new(1_000, 1.0)])
+            .unwrap();
+        let built = builder.finish().unwrap();
+        let schema = built.batch.schema();
+
+        let nullable_root = arrow_array::StructArray::new_null(schema.fields().clone(), 1);
+        let vx = session
+            .arrow()
+            .from_arrow_array(Arc::new(nullable_root), true)
+            .unwrap();
+        let mut buf = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut buf, vx.to_array_stream())
+            .await
+            .unwrap();
+
+        let file = open_vortex_buffer(&session, buf.freeze()).unwrap();
+        let err = read_all_batches(&file, schema.as_ref()).await.unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Schema(_)),
+            "expected Schema error on nullable root struct, got {err:?}"
+        );
+    }
 }
