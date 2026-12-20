@@ -17,29 +17,28 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
-use prometheus_schema::{BuiltBatch, FileMeta, validate_schema};
+use arrow_schema::{Schema, SchemaRef};
+use prometheus_schema::{
+    BuiltBatch, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS, META_LAYOUT,
+    META_SCHEMA_VERSION, SCHEMA_VERSION, validate_schema,
+};
 use vortex::array::ArrayRef as VxArrayRef;
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::{ByteBuffer, ByteBufferMut};
 use vortex::compressor::BtrBlocksCompressorBuilder;
-use vortex::file::{WriteOptionsSessionExt, WriteStrategyBuilder};
+use vortex::file::{VortexWriteOptions, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::session::VortexSession;
 
 use crate::{CompressionPreset, Error, Result, open_vortex_buffer, read_all_batches};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Encodes a validated `chunk_hot_variant_v1` [`RecordBatch`] into `.vortex` bytes.
-pub async fn write_batch_bytes(
+fn build_write_options(
     session: &VortexSession,
-    batch: &RecordBatch,
+    schema: &Schema,
     preset: CompressionPreset,
-) -> Result<ByteBuffer> {
-    validate_schema(batch.schema().as_ref())?;
-    let arr: VxArrayRef = session
-        .arrow()
-        .from_arrow_record_batch(batch.clone(), batch.schema().as_ref())?;
+) -> Result<VortexWriteOptions> {
+    let hot_labels = validate_schema(schema)?;
 
     let mut opts = session.write_options();
     if preset == CompressionPreset::Compact {
@@ -50,6 +49,43 @@ pub async fn write_batch_bytes(
             .build();
         opts = opts.with_strategy(strat);
     }
+
+    // Persist schema metadata in the Vortex footer so readers can validate layout and hot-label
+    // shredding order even before scanning data blocks (and on 0-row files).
+    let schema_version = schema
+        .metadata()
+        .get(META_SCHEMA_VERSION)
+        .map(String::as_str)
+        .unwrap_or(SCHEMA_VERSION);
+    let layout = schema
+        .metadata()
+        .get(META_LAYOUT)
+        .map(String::as_str)
+        .unwrap_or(LAYOUT_CHUNK_HOT_VARIANT_V1);
+    let hot_labels_csv = hot_labels.join(",");
+
+    Ok(opts
+        .with_metadata_segment(
+            META_SCHEMA_VERSION,
+            ByteBuffer::copy_from(schema_version.as_bytes()),
+        )
+        .with_metadata_segment(META_LAYOUT, ByteBuffer::copy_from(layout.as_bytes()))
+        .with_metadata_segment(
+            META_HOT_LABELS,
+            ByteBuffer::copy_from(hot_labels_csv.as_bytes()),
+        ))
+}
+
+/// Encodes a validated `chunk_hot_variant_v1` [`RecordBatch`] into `.vortex` bytes.
+pub async fn write_batch_bytes(
+    session: &VortexSession,
+    batch: &RecordBatch,
+    preset: CompressionPreset,
+) -> Result<ByteBuffer> {
+    let opts = build_write_options(session, batch.schema().as_ref(), preset)?;
+    let arr: VxArrayRef = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), batch.schema().as_ref())?;
 
     let mut buf = ByteBufferMut::empty();
     opts.write(&mut buf, arr.to_array_stream()).await?;
