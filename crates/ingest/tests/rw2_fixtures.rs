@@ -220,16 +220,41 @@ fn zstd_enforces_decoded_size_limit_and_handles_multiframe() {
     let dir = fixture_dir();
     let raw_pb = std::fs::read(dir.join("basic.pb")).unwrap();
     let zstd_bytes = std::fs::read(dir.join("basic.zstd.bin")).unwrap();
+    let expected: ExpectedFixture =
+        serde_json::from_slice(&std::fs::read(dir.join("expected.json")).unwrap()).unwrap();
+    let ingest_cfg = IngestConfig::default()
+        .with_replica_labels(["replica"])
+        .unwrap();
 
-    // Limit smaller than decoded protobuf must return 413 Payload Too Large.
-    let small_cfg = Rw2Config::default().with_max_body_bytes(64);
-    let mut small_dec = Rw2Decoder::new(small_cfg);
-    let err = small_dec
+    // Keep max_compressed_bytes above zstd_bytes.len() so the zstd decoded-size guard is exercised.
+    assert!(zstd_bytes.len() < raw_pb.len());
+    let mut decoded_limit_cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
+    decoded_limit_cfg.max_decoded_bytes = raw_pb.len() - 1;
+    let mut limited_dec = Rw2Decoder::new(decoded_limit_cfg);
+    let err = limited_dec
         .decode_compressed(Compression::Zstd, &zstd_bytes)
         .unwrap_err();
     assert_eq!(err.http_status_code(), 413);
 
-    // Multi-frame zstd payload (split raw_pb across two frames) must decode identically.
+    // Exact decoded-byte boundary must succeed.
+    let mut exact_cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
+    exact_cfg.max_decoded_bytes = raw_pb.len();
+    let mut exact_dec = Rw2Decoder::new(exact_cfg);
+    let exact_out = exact_dec
+        .decode_compressed(Compression::Zstd, &zstd_bytes)
+        .unwrap();
+    assert_matches_expected(&exact_out, &expected, &ingest_cfg);
+
+    // Corrupting the trailing 4-byte content checksum on the Go fixture must fail with 400.
+    let mut bad_checksum = zstd_bytes.clone();
+    *bad_checksum.last_mut().unwrap() ^= 0xff;
+    let err = exact_dec
+        .decode_compressed(Compression::Zstd, &bad_checksum)
+        .unwrap_err();
+    assert_eq!(err.http_status_code(), 400);
+
+    // Multi-frame zstd payload (split raw_pb across two frames) must decode identically, and must
+    // still fail with 413 when each frame fits individually but their sum exceeds max_decoded_bytes.
     let mid = raw_pb.len() / 2;
     let mut multiframe = ruzstd::encoding::compress_to_vec(
         &raw_pb[..mid],
@@ -240,13 +265,13 @@ fn zstd_enforces_decoded_size_limit_and_handles_multiframe() {
         ruzstd::encoding::CompressionLevel::Fastest,
     ));
 
-    let ingest_cfg = IngestConfig::default()
-        .with_replica_labels(["replica"])
-        .unwrap();
+    let err = limited_dec
+        .decode_compressed(Compression::Zstd, &multiframe)
+        .unwrap_err();
+    assert_eq!(err.http_status_code(), 413);
+
     let cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
     let mut decoder = Rw2Decoder::new(cfg);
-    let expected: ExpectedFixture =
-        serde_json::from_slice(&std::fs::read(dir.join("expected.json")).unwrap()).unwrap();
     let out = decoder
         .decode_compressed(Compression::Zstd, &multiframe)
         .unwrap();
