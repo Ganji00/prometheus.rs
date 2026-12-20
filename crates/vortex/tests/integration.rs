@@ -146,49 +146,90 @@ fn unique_test_file(name: &str) -> PathBuf {
 
 #[tokio::test]
 async fn stale_nan_bit_pattern_preserved_across_both_presets() {
+    assert_eq!(CompressionPreset::default(), CompressionPreset::Compact);
+    assert_eq!(CompressionPreset::Compact.as_str(), "compact");
+    assert_eq!(CompressionPreset::Default.as_str(), "default");
+
     let session = default_session();
+    // Write multiple distinct series (>= 2 rows and 2048 samples total) so Vortex bypasses
+    // `ConstantStrategy` and exercises both `Compact` (Pco) and `Default` (ALP/BtrBlocks) codecs.
+    const SERIES_COUNT: usize = 4;
+    const SAMPLES_PER_SERIES: usize = 512;
+
     for preset in [CompressionPreset::Compact, CompressionPreset::Default] {
         let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
-        let mut samples = Vec::with_capacity(256);
-        for i in 0..256 {
-            let ts = 1_700_000_000_000 + (i as i64) * 15_000;
-            let val = match i {
-                10 | 128 | 255 => STALE_NAN,
-                64 => f64::NAN,
-                _ => (i as f64) * 1.25,
-            };
-            samples.push(Sample::new(ts, val));
-        }
-        builder
-            .push_series(
-                "up",
-                [("job", "api"), ("instance", "10.0.0.1:8080")],
+        let mut expected_series = Vec::with_capacity(SERIES_COUNT);
+
+        for s in 0..SERIES_COUNT {
+            let instance = format!("10.0.0.{}:8080", s + 1);
+            let zone = format!("az-{s}");
+            let mut samples = Vec::with_capacity(SAMPLES_PER_SERIES);
+            for i in 0..SAMPLES_PER_SERIES {
+                let ts = 1_700_000_000_000 + (i as i64) * 15_000;
+                let val = match i {
+                    10 | 128 | 511 => STALE_NAN,
+                    64 => f64::NAN,
+                    _ => ((s * 1000 + i) as f64) * 1.25,
+                };
+                samples.push(Sample::new(ts, val));
+            }
+            builder
+                .push_series(
+                    "up",
+                    [
+                        ("job", "api"),
+                        ("instance", instance.as_str()),
+                        ("zone", zone.as_str()),
+                    ],
+                    samples.clone(),
+                )
+                .unwrap();
+            expected_series.push((
+                vec![
+                    ("instance".to_owned(), instance),
+                    ("job".to_owned(), "api".to_owned()),
+                    ("zone".to_owned(), zone),
+                ],
                 samples,
-            )
-            .unwrap();
+            ));
+        }
         let built = builder.finish().unwrap();
 
         let (bytes, meta) = write_vortex_bytes(&session, &built, preset).await.unwrap();
+        assert_eq!(meta.size_bytes, bytes.len() as u64);
         assert!(meta.size_bytes > 0);
 
         let file = open_vortex_buffer(&session, bytes).unwrap();
         let chunks = read_chunks(&file, built.batch.schema().as_ref()).await;
-        assert_eq!(chunks.len(), 1);
-        let decoded = &chunks[0].samples;
-        assert_eq!(decoded.len(), 256);
+        assert_eq!(chunks.len(), SERIES_COUNT);
 
-        for idx in [10usize, 128, 255] {
-            assert_eq!(
-                decoded[idx].value.to_bits(),
-                STALE_NAN_BITS,
-                "preset={} lost STALE_NAN bits at index {idx}",
-                preset.as_str()
-            );
-            assert!(is_stale_nan(decoded[idx].value));
+        for (s, (expected_labels, expected_samples)) in expected_series.iter().enumerate() {
+            assert_eq!(chunks[s].name, "up");
+            assert_eq!(&chunks[s].labels, expected_labels);
+            let decoded = &chunks[s].samples;
+            assert_eq!(decoded.len(), SAMPLES_PER_SERIES);
+
+            for (idx, (got, want)) in decoded.iter().zip(expected_samples.iter()).enumerate() {
+                assert_eq!(got.timestamp_ms, want.timestamp_ms);
+                match idx {
+                    10 | 128 | 511 => {
+                        assert_eq!(
+                            got.value.to_bits(),
+                            STALE_NAN_BITS,
+                            "preset={} series={s} lost STALE_NAN bits at index {idx}",
+                            preset.as_str()
+                        );
+                        assert!(is_stale_nan(got.value));
+                    }
+                    64 => {
+                        // Regular NaN must stay NaN without turning into STALE_NAN.
+                        assert!(got.value.is_nan());
+                        assert!(!is_stale_nan(got.value));
+                    }
+                    _ => assert_eq!(got.value.to_bits(), want.value.to_bits()),
+                }
+            }
         }
-        // Regular NaN must stay NaN without turning into STALE_NAN.
-        assert!(decoded[64].value.is_nan());
-        assert!(!is_stale_nan(decoded[64].value));
     }
 }
 
