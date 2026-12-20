@@ -62,6 +62,9 @@ pub struct BuiltBatch {
     pub meta: FileMeta,
 }
 
+/// Most samples or label bytes in one batch, since Arrow list and view offsets are 32-bit.
+const MAX_BATCH_OFFSET: usize = i32::MAX as usize;
+
 /// A pushed series. Its name and labels are in [`LabelStore`] under the same index.
 #[derive(Debug)]
 struct PendingSeries {
@@ -169,16 +172,20 @@ impl ChunkBatchBuilder {
     /// Like [`Self::finish`], but splits the rows into consecutive batches of at most
     /// `max_samples_per_batch` samples, built one at a time.
     ///
-    /// A single row with more samples than that gets a batch of its own. The returned [`FileMeta`]
-    /// covers all batches. Pending samples are freed as they are built, so peak memory stays lower
-    /// than with [`Self::finish`] as long as the caller drops each batch before taking the next.
+    /// A single row with more samples than that gets a batch of its own. Batches are also cut where
+    /// their samples or labels could outgrow Arrow's 32-bit offsets, so any large limit means "as
+    /// big as possible". The returned [`FileMeta`] covers all batches.
+    ///
+    /// The samples of a series are freed once its last row is built, so peak memory stays lower than
+    /// with [`Self::finish`] as long as the caller drops each batch before taking the next. A series
+    /// split across many batches stays in memory until the last of them.
     pub fn finish_batches(self, max_samples_per_batch: usize) -> Result<(FileMeta, SortedBatches)> {
         if max_samples_per_batch == 0 {
             return Err(Error::InvalidConfig(
                 "max_samples_per_batch must be greater than zero".to_owned(),
             ));
         }
-        Ok(self.sort(max_samples_per_batch))
+        Ok(self.sort(max_samples_per_batch.min(MAX_BATCH_OFFSET)))
     }
 
     fn sort(mut self, max_samples_per_batch: usize) -> (FileMeta, SortedBatches) {
@@ -205,6 +212,7 @@ impl ChunkBatchBuilder {
             chunks: self.chunks,
             next: 0,
             max_samples_per_batch,
+            max_label_bytes_per_batch: MAX_BATCH_OFFSET,
         };
         (meta, batches)
     }
@@ -276,6 +284,8 @@ pub struct SortedBatches {
     /// First row that is not built yet.
     next: usize,
     max_samples_per_batch: usize,
+    /// Limit on the summed [`LabelSet::max_encoded_len`]. Always [`MAX_BATCH_OFFSET`] outside tests.
+    max_label_bytes_per_batch: usize,
 }
 
 impl SortedBatches {
@@ -287,14 +297,18 @@ impl SortedBatches {
     /// Returns the rows of the next batch.
     fn next_rows(&self) -> Range<usize> {
         let mut num_samples = 0usize;
+        let mut label_bytes = 0usize;
         let len = self.chunks[self.next..]
             .iter()
             .take_while(|chunk| {
                 num_samples = num_samples.saturating_add(chunk.samples.len());
+                label_bytes =
+                    label_bytes.saturating_add(self.labels.labels(chunk.series).max_encoded_len());
                 num_samples <= self.max_samples_per_batch
+                    && label_bytes <= self.max_label_bytes_per_batch
             })
             .count();
-        // Always make progress, even if one row exceeds the limit.
+        // Always make progress, even if one row exceeds a limit.
         let end = (self.next + len.max(1)).min(self.chunks.len());
         self.next..end
     }
@@ -684,6 +698,30 @@ mod tests {
                 offset += batch.num_rows();
             }
         }
+    }
+
+    #[test]
+    fn finish_batches_splits_by_label_bytes() {
+        let expected = interleaved_builder().finish().unwrap().batch;
+        let (_, mut batches) = interleaved_builder().finish_batches(usize::MAX).unwrap();
+        assert_eq!(batches.max_samples_per_batch, i32::MAX as usize);
+        // Row 0 is `other`, rows 1 to 4 are `up`. Leave room for two `up` rows.
+        batches.max_label_bytes_per_batch = 2 * batches.labels.labels(0).max_encoded_len();
+        let rows: Vec<usize> = batches
+            .by_ref()
+            .scan(0, |offset, batch| {
+                let batch = batch.unwrap();
+                assert_eq!(batch, expected.slice(*offset, batch.num_rows()));
+                *offset += batch.num_rows();
+                Some(batch.num_rows())
+            })
+            .collect();
+        assert_eq!(rows, [2, 2, 1]);
+
+        // A row over the limit still gets a batch of its own.
+        let (_, mut batches) = interleaved_builder().finish_batches(usize::MAX).unwrap();
+        batches.max_label_bytes_per_batch = 1;
+        assert_eq!(batches.map(|b| b.unwrap().num_rows()).sum::<usize>(), 5);
     }
 
     #[test]

@@ -173,6 +173,18 @@ impl<'a> LabelSet<'a> {
             .map(move |(i, label)| (i, label.value(self.text)))
     }
 
+    /// Returns an upper bound on the Variant metadata and value bytes of this set.
+    ///
+    /// It counts hot labels and assumes that no other row shares the metadata, so it stays cheap.
+    pub(crate) fn max_encoded_len(self) -> usize {
+        // Metadata and object each have a header byte, a count and one offset more than labels.
+        const PER_SET: usize = 2 * (1 + 4 + 4);
+        // Offset of the name, then field ID, offset, header byte and length of the value.
+        const PER_LABEL: usize = 4 + (4 + 4 + 1 + 4);
+        let text: usize = self.labels.iter().map(|l| l.end - l.start).sum();
+        PER_SET + PER_LABEL * self.labels.len() + text
+    }
+
     /// Returns `true` if any hot labels are configured, whether or not this set has them.
     pub(crate) fn is_shredded(&self) -> bool {
         !self.hot.is_empty()

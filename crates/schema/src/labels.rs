@@ -311,6 +311,30 @@ mod tests {
     }
 
     #[test]
+    fn max_encoded_len_covers_metadata_and_values() {
+        // Cover short and long strings and 1, 2 and 3 byte offsets and field IDs.
+        let long = "v".repeat(70_000);
+        let many: Labels = (0..70_000)
+            .map(|i| (format!("l{i:05}"), "x".into()))
+            .collect();
+        for set in [
+            labels(&[]),
+            labels(&[("a", "b")]),
+            labels(&[("a", &long)]),
+            many,
+        ] {
+            let mut store = LabelStore::default();
+            store.push("m", set.iter().map(|(k, v)| (k.as_str(), v.as_str())), &[]);
+            let rows = [store.labels(0)];
+            let metadata = MetadataColumn::build(&rows).unwrap();
+            let values = build_residual_values(&metadata, &rows).unwrap();
+            let encoded = metadata.bytes.len() + values.value(0).len();
+            let bound = rows[0].max_encoded_len();
+            assert!(encoded <= bound, "{encoded} > {bound}");
+        }
+    }
+
+    #[test]
     fn rejects_buffers_that_outgrow_view_offsets() {
         let max = i32::MAX as usize;
         assert!(check_view_buffer_len("labels", max).is_ok());
