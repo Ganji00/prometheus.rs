@@ -224,6 +224,15 @@ impl Decompressor {
                             limit: max_decoded_bytes,
                         });
                     }
+                    // ruzstd records and hashes the optional 4-byte content checksum but never
+                    // compares them, so verify integrity explicitly after draining the frame.
+                    if let Some(expected) = stream.decoder.get_checksum_from_data()
+                        && stream.decoder.get_calculated_checksum() != Some(expected)
+                    {
+                        return Err(IngestError::Decompress(
+                            "zstd content checksum mismatch".to_owned(),
+                        ));
+                    }
                 }
             }
         }
@@ -314,5 +323,32 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.http_status_code(), 400);
         assert_eq!(dec.buf.capacity(), 0);
+    }
+
+    #[test]
+    fn zstd_rejects_bad_content_checksum() {
+        // Minimal valid single-segment zstd frame containing raw block "hello" with
+        // Content_Checksum_flag = 1 and a corrupted 4-byte checksum trailer.
+        let mut frame = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x24, // FHD: Single_Segment=1, Content_Checksum=1, 1-byte FCS
+            0x05, // FCS = 5
+            0x29, 0x00, 0x00, // Last raw block of length 5: (5 << 3) | 1
+        ];
+        frame.extend_from_slice(b"hello");
+        frame.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+        let mut dec = Decompressor::new();
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &frame,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert_eq!(err.http_status_code(), 400);
+        assert!(err.to_string().contains("checksum"), "got: {err}");
     }
 }
