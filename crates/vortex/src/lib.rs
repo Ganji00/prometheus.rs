@@ -22,6 +22,7 @@ mod writer;
 
 pub use reader::{open_vortex_buffer, open_vortex_file, read_all_batches};
 pub use vortex::buffer::ByteBuffer;
+pub use vortex::error::VortexError;
 pub use vortex::file::VortexFile;
 pub use vortex::session::VortexSession;
 pub use writer::{merge_disjoint, write_batch_bytes, write_vortex_bytes, write_vortex_file};
@@ -69,20 +70,14 @@ pub enum Error {
     #[error(transparent)]
     Arrow(#[from] arrow_schema::ArrowError),
     /// Underlying Vortex file or encoding error.
-    #[error("vortex error: {0}")]
-    Vortex(String),
+    #[error(transparent)]
+    Vortex(#[from] VortexError),
     /// Local filesystem I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
     /// Invalid input or mismatched schemas during a merge operation.
     #[error("invalid merge input: {0}")]
     InvalidMerge(String),
-}
-
-impl From<vortex::error::VortexError> for Error {
-    fn from(err: vortex::error::VortexError) -> Self {
-        Self::Vortex(err.to_string())
-    }
 }
 
 /// Convenience result alias for [`Error`].
