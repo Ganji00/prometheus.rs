@@ -39,6 +39,7 @@ const MAX_RETAINED_BUF_BYTES: usize = 1024 * 1024;
 
 /// Supported compression codings for Remote Write 2.0 request bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Compression {
     /// Raw Snappy block compression (`Content-Encoding: snappy`).
     Snappy,

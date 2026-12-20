@@ -23,9 +23,9 @@ use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use prometheus_ingest::{
     Compression, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS, HEADER_WRITTEN_SAMPLES,
-    IngestConfig, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder, Rw2ResponseHeaders, is_stale_nan,
+    IngestConfig, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
 };
-use prometheus_schema::{hot_variant_schema, validate_schema};
+use prometheus_schema::{hot_variant_schema, is_stale_nan, validate_schema};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
