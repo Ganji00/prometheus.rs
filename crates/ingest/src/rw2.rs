@@ -262,7 +262,7 @@ impl Rw2Decoder {
             stats.skipped_exemplars += ts.exemplars.len() as u64;
         }
 
-        let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema.clone());
+        let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema().clone());
 
         for (ts_idx, ts) in req.timeseries.iter().enumerate() {
             let name_sym = self.validate_and_prepare_labels(ts_idx, &ts.labels_refs, symbols)?;
@@ -550,7 +550,7 @@ mod tests {
 
         assert_eq!(out.stats.written_samples, 3);
         assert_eq!(out.batch.num_rows(), 2);
-        assert_eq!(out.batch.schema(), hot_variant_schema(&ingest_cfg.schema));
+        assert_eq!(out.batch.schema(), hot_variant_schema(ingest_cfg.schema()));
         let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
 
         let names = out.batch.column(0).as_string_view();

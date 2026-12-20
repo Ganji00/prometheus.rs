@@ -79,7 +79,7 @@ fn assert_matches_expected(
     );
 
     let batch = &out.batch;
-    assert_eq!(batch.schema(), hot_variant_schema(&cfg.schema));
+    assert_eq!(batch.schema(), hot_variant_schema(cfg.schema()));
     let hot_labels = validate_schema(batch.schema().as_ref()).unwrap();
 
     let names = batch.column(0).as_string_view();

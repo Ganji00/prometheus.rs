@@ -18,11 +18,13 @@ use std::collections::BTreeSet;
 use arrow_array::RecordBatch;
 use prometheus_schema::{COL_NAME, FileMeta, SchemaConfig};
 
+use crate::error::IngestError;
+
 /// Shared configuration controlling canonical Arrow batch assembly across ingestion protocols.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IngestConfig {
     /// Canonical `chunk_hot_variant_v1` schema settings (hot labels, chunk cap).
-    pub schema: SchemaConfig,
+    schema: SchemaConfig,
     /// Optional sorted, deduplicated HA replica label names stripped before hashing and output.
     ///
     /// Empty by default so single-node ingestion preserves all labels unchanged.
@@ -30,16 +32,29 @@ pub struct IngestConfig {
 }
 
 impl IngestConfig {
-    /// Creates an [`IngestConfig`] backed by the provided [`SchemaConfig`].
+    /// Returns the canonical `chunk_hot_variant_v1` schema configuration.
+    #[inline]
     #[must_use]
-    pub fn with_schema(mut self, schema: SchemaConfig) -> Self {
+    pub const fn schema(&self) -> &SchemaConfig {
+        &self.schema
+    }
+
+    /// Sets the [`SchemaConfig`], rejecting any overlap with configured [`Self::replica_labels`].
+    pub fn with_schema(mut self, schema: SchemaConfig) -> Result<Self, IngestError> {
+        for label in &self.replica_labels {
+            if schema.is_hot_label(label) {
+                return Err(IngestError::InvalidConfig(format!(
+                    "label `{label}` cannot be in both hot_labels and replica_labels"
+                )));
+            }
+        }
         self.schema = schema;
-        self
+        Ok(self)
     }
 
     /// Sets HA replica label names stripped before hashing canonical `series_id` values and
     /// encoding output labels.
-    pub fn with_replica_labels<I, S>(mut self, labels: I) -> prometheus_schema::Result<Self>
+    pub fn with_replica_labels<I, S>(mut self, labels: I) -> Result<Self, IngestError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -48,14 +63,19 @@ impl IngestConfig {
         for label in labels {
             let label = label.into();
             if label.is_empty() {
-                return Err(prometheus_schema::Error::InvalidConfig(
+                return Err(IngestError::InvalidConfig(
                     "HA replica label name must not be empty".to_owned(),
                 ));
             }
             if label == COL_NAME {
-                return Err(prometheus_schema::Error::InvalidConfig(
+                return Err(IngestError::InvalidConfig(
                     "`__name__` must not be in replica_labels".to_owned(),
                 ));
+            }
+            if self.schema.is_hot_label(&label) {
+                return Err(IngestError::InvalidConfig(format!(
+                    "label `{label}` cannot be in both hot_labels and replica_labels"
+                )));
             }
             set.insert(label);
         }

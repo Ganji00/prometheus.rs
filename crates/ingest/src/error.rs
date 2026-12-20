@@ -46,6 +46,10 @@ pub enum IngestError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    /// Ingestion configuration is invalid (for example invalid or overlapping replica labels).
+    #[error("invalid ingest config: {0}")]
+    InvalidConfig(String),
+
     /// Canonical schema or batch construction error from [`prometheus_schema`].
     #[error("schema error: {0}")]
     Schema(#[from] prometheus_schema::Error),
@@ -60,7 +64,7 @@ impl IngestError {
             Self::PayloadTooLarge { .. } => 413,
             Self::Decompress(_) | Self::ProtoDecode(_) | Self::InvalidRequest(_) => 400,
             Self::Schema(prometheus_schema::Error::InvalidData(_)) => 400,
-            Self::Schema(_) => 500,
+            Self::InvalidConfig(_) | Self::Schema(_) => 500,
         }
     }
 }
