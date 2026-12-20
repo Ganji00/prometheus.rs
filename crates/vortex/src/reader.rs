@@ -14,9 +14,10 @@
 //! Local `.vortex` reader returning Arrow [`RecordBatch`]es directly.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{Field, Schema};
 use futures_util::TryStreamExt;
 use prometheus_schema::{
@@ -67,6 +68,7 @@ pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<
     validate_file_layout(file, schema, &expected_hot)?;
 
     let mut stream = file.scan()?.into_array_stream()?;
+    let schema_ref = Arc::new(schema.clone());
     let target_field = Field::new_struct("", schema.fields().clone(), false);
     let mut ctx = file.session().create_execution_ctx();
     let mut out = Vec::new();
@@ -76,7 +78,24 @@ pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<
         }
         validate_chunk_hot_labels(&arr, &expected_hot)?;
         let arrow = arr.execute_arrow(Some(&target_field), &mut ctx)?;
-        out.push(RecordBatch::from(arrow.as_struct().clone()));
+        let Some(struct_arr) = arrow.as_struct_opt() else {
+            return Err(SchemaError::InvalidSchema(format!(
+                "vortex chunk must export to an Arrow StructArray, got {}",
+                arrow.data_type()
+            ))
+            .into());
+        };
+        if struct_arr.null_count() > 0 {
+            return Err(SchemaError::InvalidSchema(format!(
+                "vortex root struct contains {} null row(s), which cannot be represented as a RecordBatch",
+                struct_arr.null_count()
+            ))
+            .into());
+        }
+        out.push(RecordBatch::try_new(
+            Arc::clone(&schema_ref),
+            struct_arr.columns().to_vec(),
+        )?);
     }
     Ok(out)
 }
