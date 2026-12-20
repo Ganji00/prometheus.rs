@@ -848,4 +848,350 @@ mod tests {
         assert!(decoder.proto_req.symbols.is_empty());
         assert!(decoder.proto_req.timeseries.is_empty());
     }
+
+    #[test]
+    fn default_config_preserves_replica_label_and_distinct_series_ids() {
+        let req = make_req(
+            &["", "__name__", "up", "replica", "ha-0", "ha-1"],
+            vec![
+                write_v2::TimeSeries {
+                    labels_refs: vec![1, 2, 3, 4],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1_000,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                },
+                write_v2::TimeSeries {
+                    labels_refs: vec![1, 2, 3, 5],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1_000,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                },
+            ],
+        );
+        let mut decoder = Rw2Decoder::default();
+        let out = decoder.decode_request(&req).unwrap();
+        assert_eq!(out.batch.num_rows(), 2);
+
+        let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
+        let ids = out.batch.column(1).as_primitive::<UInt64Type>();
+        assert_ne!(ids.value(0), ids.value(1));
+        let lbls: Vec<_> = (0..2)
+            .map(|r| decode_row_labels(&out.batch, &hot, r))
+            .collect();
+        assert!(
+            lbls.iter()
+                .any(|m| m.get("replica").map(String::as_str) == Some("ha-0"))
+        );
+        assert!(
+            lbls.iter()
+                .any(|m| m.get("replica").map(String::as_str) == Some("ha-1"))
+        );
+    }
+
+    #[test]
+    fn covers_protobuf_empty_histogram_only_labels_headers_and_reuse_after_errors() {
+        // Response header formatting uses canonical RW 2.0 `*-Written` names.
+        let hdrs = Rw2ResponseHeaders {
+            written_samples: 7,
+            written_histograms: 2,
+            written_exemplars: 1,
+        };
+        assert_eq!(
+            hdrs.header_pairs(),
+            [
+                ("X-Prometheus-Remote-Write-Samples-Written", "7".to_owned()),
+                (
+                    "X-Prometheus-Remote-Write-Histograms-Written",
+                    "2".to_owned()
+                ),
+                (
+                    "X-Prometheus-Remote-Write-Exemplars-Written",
+                    "1".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            Rw2ResponseHeaders::default().header_pairs(),
+            [
+                ("X-Prometheus-Remote-Write-Samples-Written", "0".to_owned()),
+                (
+                    "X-Prometheus-Remote-Write-Histograms-Written",
+                    "0".to_owned()
+                ),
+                (
+                    "X-Prometheus-Remote-Write-Exemplars-Written",
+                    "0".to_owned()
+                ),
+            ]
+        );
+
+        let ingest_cfg = IngestConfig::default()
+            .with_replica_labels(["replica"])
+            .unwrap();
+        let mut cfg = Rw2Config::default().with_ingest(ingest_cfg);
+        cfg.max_decoded_bytes = 256;
+        let mut decoder = Rw2Decoder::new(cfg);
+        assert_eq!(decoder.config().max_decoded_bytes, 256);
+
+        // Empty protobuf decodes cleanly to an empty batch.
+        let empty = decoder.decode_protobuf(&[]).unwrap();
+        assert_eq!(empty.batch.num_rows(), 0);
+        assert_eq!(empty.stats.series, 0);
+        assert_eq!(empty.meta.row_count, 0);
+        assert_eq!(empty.meta.min_ts, 0);
+        assert_eq!(empty.meta.max_ts, 0);
+
+        // Histogram-only request yields 0 rows while recording skipped_histograms, and still
+        // validates labels on histogram-only series.
+        let hist_only = make_req(
+            &["", "__name__", "rpc_duration_seconds"],
+            vec![write_v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                histograms: vec![write_v2::Histogram::default()],
+                ..Default::default()
+            }],
+        );
+        let hist_out = decoder.decode_request(&hist_only).unwrap();
+        assert_eq!(hist_out.batch.num_rows(), 0);
+        assert_eq!(hist_out.stats.written_samples, 0);
+        assert_eq!(hist_out.stats.skipped_histograms, 1);
+
+        let bad_hist_labels = make_req(
+            &["", "job", "api"],
+            vec![write_v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                histograms: vec![write_v2::Histogram::default()],
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            decoder
+                .decode_request(&bad_hist_labels)
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+
+        // Additional label validation branches: OOB key/value, empty key, empty __name__,
+        // adjacent sorted duplicate, duplicate stripped replica label, duplicate empty-value label.
+        for bad_req in [
+            make_req(
+                &["", "__name__", "up"],
+                vec![write_v2::TimeSeries {
+                    labels_refs: vec![99, 2],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                }],
+            ),
+            make_req(
+                &["", "__name__", "up"],
+                vec![write_v2::TimeSeries {
+                    labels_refs: vec![1, 99],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                }],
+            ),
+            make_req(
+                &["", "__name__", "up"],
+                vec![write_v2::TimeSeries {
+                    labels_refs: vec![0, 2, 1, 2],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                }],
+            ),
+            make_req(
+                &["", "__name__"],
+                vec![write_v2::TimeSeries {
+                    labels_refs: vec![1, 0],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                }],
+            ),
+            make_req(
+                &["", "__name__", "up", "job", "a", "b"],
+                vec![write_v2::TimeSeries {
+                    labels_refs: vec![1, 2, 3, 4, 3, 5],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                }],
+            ),
+            make_req(
+                &["", "__name__", "up", "replica", "a", "b"],
+                vec![write_v2::TimeSeries {
+                    labels_refs: vec![1, 2, 3, 4, 3, 5],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                }],
+            ),
+            make_req(
+                &["", "__name__", "up", "job", "a"],
+                vec![write_v2::TimeSeries {
+                    labels_refs: vec![1, 2, 3, 0, 3, 4],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                }],
+            ),
+        ] {
+            assert_eq!(
+                decoder
+                    .decode_request(&bad_req)
+                    .unwrap_err()
+                    .http_status_code(),
+                400
+            );
+        }
+
+        // Reuse the same decoder through 415 -> 413 -> 400 decompress -> 400 corrupt proto ->
+        // 400 mid-batch invalid series -> valid decode with empty-value label dropped and
+        // multi-series min_ts sorting.
+        assert_eq!(
+            decoder
+                .decode_http("application/json", ["gzip"], &[0xff; 512])
+                .unwrap_err()
+                .http_status_code(),
+            415
+        );
+        assert_eq!(
+            decoder
+                .decode_http(RW2_CONTENT_TYPE, ["gzip"], &[0xff; 512])
+                .unwrap_err()
+                .http_status_code(),
+            415
+        );
+        assert_eq!(
+            decoder
+                .decode_protobuf(&[0u8; 257])
+                .unwrap_err()
+                .http_status_code(),
+            413
+        );
+        assert_eq!(
+            decoder
+                .decode_compressed(Compression::Snappy, &[0xff, 0xff])
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+        let corrupt_pb = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        assert_eq!(
+            decoder
+                .decode_protobuf(&corrupt_pb)
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+        let corrupt_snappy = snap::raw::Encoder::new().compress_vec(&corrupt_pb).unwrap();
+        assert_eq!(
+            decoder
+                .decode_compressed(Compression::Snappy, &corrupt_snappy)
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+        let partial_bad = make_req(
+            &["", "__name__", "up", "job", "api"],
+            vec![
+                write_v2::TimeSeries {
+                    labels_refs: vec![1, 2, 3, 4],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 100,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                },
+                write_v2::TimeSeries {
+                    labels_refs: vec![3, 4], // missing __name__
+                    samples: vec![write_v2::Sample {
+                        value: 2.0,
+                        timestamp: 200,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(
+            decoder
+                .decode_request(&partial_bad)
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+
+        // Final valid decode on the same decoder confirms no stale state leaked across errors.
+        let valid_req = make_req(
+            &["", "__name__", "up", "job", "api", "empty_lbl"],
+            vec![
+                write_v2::TimeSeries {
+                    labels_refs: vec![1, 2, 3, 4, 5, 0],
+                    samples: vec![write_v2::Sample {
+                        value: 2.0,
+                        timestamp: 2_000,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                },
+                write_v2::TimeSeries {
+                    labels_refs: vec![1, 2, 3, 4],
+                    samples: vec![write_v2::Sample {
+                        value: 1.0,
+                        timestamp: 1_000,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                },
+            ],
+        );
+        let pb = valid_req.encode_to_vec();
+        let out = decoder.decode_protobuf(&pb).unwrap();
+        assert_eq!(out.batch.num_rows(), 2);
+        let ids = out.batch.column(1).as_primitive::<UInt64Type>();
+        assert_eq!(ids.value(0), ids.value(1));
+        let min_ts = out
+            .batch
+            .column(2)
+            .as_primitive::<TimestampMillisecondType>();
+        assert_eq!(min_ts.value(0), 1_000);
+        assert_eq!(min_ts.value(1), 2_000);
+        let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
+        assert!(!decode_row_labels(&out.batch, &hot, 0).contains_key("empty_lbl"));
+        assert!(!decode_row_labels(&out.batch, &hot, 1).contains_key("empty_lbl"));
+    }
 }

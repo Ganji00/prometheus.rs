@@ -122,3 +122,63 @@ pub struct IngestBatch {
     /// Per-request ingestion accounting counters.
     pub stats: IngestStats,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_strips_no_replica_labels() {
+        let cfg = IngestConfig::default();
+        assert!(cfg.replica_labels().is_empty());
+        assert!(!cfg.is_replica_label("replica"));
+        assert!(!cfg.is_replica_label("prometheus_replica"));
+    }
+
+    #[test]
+    fn replica_labels_deduplicate_sort_and_validate_boundaries() {
+        let cfg = IngestConfig::default()
+            .with_replica_labels(["replica", "prometheus_replica", "replica"])
+            .unwrap();
+        assert_eq!(cfg.replica_labels(), &["prometheus_replica", "replica"]);
+        assert!(cfg.is_replica_label("replica"));
+        assert!(cfg.is_replica_label("prometheus_replica"));
+        assert!(!cfg.is_replica_label("job"));
+
+        assert_eq!(
+            IngestConfig::default()
+                .with_replica_labels([""])
+                .unwrap_err()
+                .http_status_code(),
+            500
+        );
+        assert_eq!(
+            IngestConfig::default()
+                .with_replica_labels(["__name__"])
+                .unwrap_err()
+                .http_status_code(),
+            500
+        );
+        // Overlap with default hot_labels (`job`) must be rejected.
+        assert_eq!(
+            IngestConfig::default()
+                .with_replica_labels(["job"])
+                .unwrap_err()
+                .http_status_code(),
+            500
+        );
+
+        // Switching to a custom schema whose hot_labels overlap existing replica_labels must fail.
+        let custom_schema = SchemaConfig::new(["replica", "job"]).unwrap();
+        assert_eq!(
+            cfg.clone()
+                .with_schema(custom_schema)
+                .unwrap_err()
+                .http_status_code(),
+            500
+        );
+        let non_overlapping = SchemaConfig::new(["tenant", "job"]).unwrap();
+        let updated = cfg.with_schema(non_overlapping.clone()).unwrap();
+        assert_eq!(updated.schema(), &non_overlapping);
+    }
+}

@@ -68,3 +68,39 @@ impl IngestError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_every_variant_to_expected_http_status_code() {
+        let cases = [
+            (
+                IngestError::UnsupportedContentType("text/plain".into()),
+                415,
+            ),
+            (IngestError::UnsupportedContentEncoding("br".into()), 415),
+            (IngestError::PayloadTooLarge { limit: 128 }, 413),
+            (IngestError::Decompress("corrupt".into()), 400),
+            (IngestError::ProtoDecode("bad wire".into()), 400),
+            (IngestError::InvalidRequest("missing __name__".into()), 400),
+            (IngestError::InvalidConfig("bad config".into()), 500),
+            (
+                IngestError::Schema(prometheus_schema::Error::InvalidData("empty".into())),
+                400,
+            ),
+            (
+                IngestError::Schema(prometheus_schema::Error::InvalidConfig("bad".into())),
+                500,
+            ),
+            (
+                IngestError::Schema(prometheus_schema::Error::InvalidSchema("bad".into())),
+                500,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.http_status_code(), expected, "for error: {err}");
+        }
+    }
+}
