@@ -42,14 +42,10 @@ pub async fn open_vortex_file(
 }
 
 /// Scans all rows of a `.vortex` file into Arrow [`RecordBatch`]es matching `schema`.
-pub async fn read_all_batches(
-    session: &VortexSession,
-    file: &VortexFile,
-    schema: &Schema,
-) -> Result<Vec<RecordBatch>> {
+pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<RecordBatch>> {
     let mut stream = file.scan()?.into_array_stream()?;
     let target_field = Field::new_struct("", schema.fields().clone(), false);
-    let mut ctx = session.create_execution_ctx();
+    let mut ctx = file.session().create_execution_ctx();
     let mut out = Vec::new();
     while let Some(arr) = stream.try_next().await? {
         if arr.is_empty() {

@@ -27,8 +27,8 @@ use prometheus_schema::{
     SchemaConfig, is_stale_nan, validate_schema,
 };
 use prometheus_vortex::{
-    CompressionPreset, VortexFile, VortexSession, default_session, merge_disjoint,
-    open_vortex_buffer, open_vortex_file, read_all_batches, write_vortex_bytes, write_vortex_file,
+    CompressionPreset, VortexFile, default_session, merge_disjoint, open_vortex_buffer,
+    open_vortex_file, read_all_batches, write_vortex_bytes, write_vortex_file,
 };
 
 #[derive(Debug, PartialEq)]
@@ -38,13 +38,9 @@ struct DecodedChunk {
     samples: Vec<Sample>,
 }
 
-async fn read_chunks(
-    session: &VortexSession,
-    file: &VortexFile,
-    schema: &Schema,
-) -> Vec<DecodedChunk> {
+async fn read_chunks(file: &VortexFile, schema: &Schema) -> Vec<DecodedChunk> {
     let hot_labels = validate_schema(schema).unwrap();
-    let batches = read_all_batches(session, file, schema).await.unwrap();
+    let batches = read_all_batches(file, schema).await.unwrap();
     let mut chunks = Vec::new();
     for batch in &batches {
         decode_batch_chunks(batch, &hot_labels, &mut chunks);
@@ -176,7 +172,7 @@ async fn stale_nan_bit_pattern_preserved_across_both_presets() {
         assert!(meta.size_bytes > 0);
 
         let file = open_vortex_buffer(&session, bytes).unwrap();
-        let chunks = read_chunks(&session, &file, built.batch.schema().as_ref()).await;
+        let chunks = read_chunks(&file, built.batch.schema().as_ref()).await;
         assert_eq!(chunks.len(), 1);
         let decoded = &chunks[0].samples;
         assert_eq!(decoded.len(), 256);
@@ -227,7 +223,7 @@ async fn round_trip_local_file_and_disjoint_merge() {
     assert!(meta1.size_bytes > 0);
 
     let file1 = open_vortex_file(&session, &path).await.unwrap();
-    let decoded1 = read_chunks(&session, &file1, built1.batch.schema().as_ref()).await;
+    let decoded1 = read_chunks(&file1, built1.batch.schema().as_ref()).await;
     assert_eq!(decoded1.len(), 1);
     assert_eq!(decoded1[0].name, "http_requests_total");
     assert_eq!(
@@ -276,7 +272,7 @@ async fn round_trip_local_file_and_disjoint_merge() {
     assert_eq!(merged_rows, 2);
 
     let merged_file = open_vortex_buffer(&session, merged_bytes).unwrap();
-    let merged_chunks = read_chunks(&session, &merged_file, built1.batch.schema().as_ref()).await;
+    let merged_chunks = read_chunks(&merged_file, built1.batch.schema().as_ref()).await;
     assert_eq!(merged_chunks.len(), 2);
     assert_eq!(merged_chunks[0].name, "http_requests_total");
     assert_eq!(merged_chunks[0].labels, decoded1[0].labels);
@@ -342,7 +338,7 @@ async fn empty_batch_and_empty_hot_labels_round_trip() {
     assert_eq!(empty_meta.row_count, 0);
     let empty_file = open_vortex_buffer(&session, empty_bytes).unwrap();
     assert!(
-        read_chunks(&session, &empty_file, empty_built.batch.schema().as_ref())
+        read_chunks(&empty_file, empty_built.batch.schema().as_ref())
             .await
             .is_empty()
     );
@@ -361,7 +357,7 @@ async fn empty_batch_and_empty_hot_labels_round_trip() {
         .await
         .unwrap();
     let file = open_vortex_buffer(&session, bytes).unwrap();
-    let decoded = read_chunks(&session, &file, built.batch.schema().as_ref()).await;
+    let decoded = read_chunks(&file, built.batch.schema().as_ref()).await;
     assert_eq!(decoded.len(), 1);
     assert_eq!(
         decoded[0].labels,

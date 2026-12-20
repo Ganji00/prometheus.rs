@@ -134,7 +134,7 @@ pub async fn merge_disjoint(
             )));
         }
         let file = open_vortex_buffer(session, bytes.clone())?;
-        all_batches.extend(read_all_batches(session, &file, schema).await?);
+        all_batches.extend(read_all_batches(&file, schema).await?);
     }
 
     let merged = arrow_select::concat::concat_batches(target_schema, &all_batches)?;
