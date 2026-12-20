@@ -375,10 +375,28 @@ mod tests {
             parse_content_encoding(["  zstd\t"]).unwrap(),
             Compression::Zstd
         );
-        assert!(parse_content_encoding(["snappy, zstd"]).is_err());
-        assert!(parse_content_encoding(["gzip"]).is_err());
-        assert!(parse_content_encoding([" , "]).is_err());
-        assert!(parse_content_encoding(["snappÿ"]).is_err());
+        assert_eq!(
+            parse_content_encoding(["", "snappy"]).unwrap(),
+            Compression::Snappy
+        );
+        assert_eq!(
+            parse_content_encoding(["zstd", ""]).unwrap(),
+            Compression::Zstd
+        );
+
+        for invalid in [
+            vec!["snappy, zstd"],
+            vec!["gzip"],
+            vec![" , "],
+            vec!["   "],
+            vec!["snappÿ"],
+            vec!["", ""],
+            vec!["snappy", "zstd"],
+            vec!["snappy", "snappy"],
+        ] {
+            let err = parse_content_encoding(invalid.iter().copied()).unwrap_err();
+            assert_eq!(err.http_status_code(), 415, "expected 415 for {invalid:?}");
+        }
     }
 
     #[test]
@@ -512,5 +530,113 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.http_status_code(), 400);
+    }
+
+    #[test]
+    fn decompressor_enforces_compressed_window_corrupt_and_recovers_on_reuse() {
+        let payload = b"remote write 2.0 recovery payload repeated repeated repeated";
+        let valid_snappy = snap::raw::Encoder::new()
+            .compress_vec(payload.as_slice())
+            .unwrap();
+        let valid_zstd = ruzstd::encoding::compress_to_vec(
+            payload.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+
+        let mut dec = Decompressor::new();
+
+        // Compressed size limit -> 413 for both Snappy and Zstd.
+        for (enc, wire) in [
+            (Compression::Snappy, valid_snappy.as_slice()),
+            (Compression::Zstd, valid_zstd.as_slice()),
+        ] {
+            let err = dec
+                .decompress(
+                    enc,
+                    wire,
+                    wire.len() - 1,
+                    DEFAULT_MAX_BODY_BYTES,
+                    DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+                )
+                .unwrap_err();
+            assert_eq!(err.http_status_code(), 413);
+        }
+
+        // Empty and corrupt Snappy inputs -> 400.
+        for bad_snappy in [&[][..], &[0x80][..], &[0x04, 0x00][..]] {
+            let err = dec
+                .decompress(
+                    Compression::Snappy,
+                    bad_snappy,
+                    DEFAULT_MAX_BODY_BYTES,
+                    DEFAULT_MAX_BODY_BYTES,
+                    DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+                )
+                .unwrap_err();
+            assert_eq!(err.http_status_code(), 400);
+        }
+
+        // Empty, bad magic, trailing garbage, and truncated Zstd inputs -> 400.
+        let mut with_trailing_garbage = valid_zstd.clone();
+        with_trailing_garbage.extend_from_slice(&[0x00, 0x01, 0x02, 0x03]);
+        let truncated_zstd = &valid_zstd[..valid_zstd.len() - 2];
+        for bad_zstd in [
+            &[][..],
+            &[0x00, 0x01, 0x02, 0x03][..],
+            with_trailing_garbage.as_slice(),
+            truncated_zstd,
+        ] {
+            let err = dec
+                .decompress(
+                    Compression::Zstd,
+                    bad_zstd,
+                    DEFAULT_MAX_BODY_BYTES,
+                    DEFAULT_MAX_BODY_BYTES,
+                    DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+                )
+                .unwrap_err();
+            assert_eq!(err.http_status_code(), 400);
+        }
+
+        // Zstd window size limit exceeded -> 400.
+        let window_frame = [
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x00, // FHD: Single_Segment=0, no FCS
+            0x00, // Window_Descriptor: 1024 bytes
+        ];
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &window_frame,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                512,
+            )
+            .unwrap_err();
+        assert_eq!(err.http_status_code(), 400);
+
+        // Same Decompressor instance recovers cleanly for both encodings after errors.
+        assert_eq!(
+            dec.decompress(
+                Compression::Snappy,
+                &valid_snappy,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap(),
+            payload
+        );
+        assert_eq!(
+            dec.decompress(
+                Compression::Zstd,
+                &valid_zstd,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap(),
+            payload
+        );
     }
 }
