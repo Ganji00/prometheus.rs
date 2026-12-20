@@ -237,6 +237,7 @@ impl Rw2Decoder {
 
         for (ts_idx, ts) in req.timeseries.iter().enumerate() {
             let name_sym = self.validate_and_prepare_labels(ts_idx, &ts.labels_refs, symbols)?;
+            validate_metadata_and_exemplars(ts_idx, ts, symbols.len())?;
 
             if ts.samples.is_empty() {
                 continue;
@@ -359,6 +360,46 @@ impl Rw2Decoder {
             ))
         })
     }
+}
+
+/// Validates symbol-table references in `metadata` and `exemplars` matching Go
+/// `storage/remote/write_handler.go`, even while metadata and exemplars are not yet materialized.
+fn validate_metadata_and_exemplars(
+    ts_idx: usize,
+    ts: &write_v2::TimeSeries,
+    sym_len: usize,
+) -> Result<(), IngestError> {
+    if let Some(meta) = &ts.metadata {
+        if (meta.help_ref as usize) >= sym_len {
+            return Err(IngestError::InvalidRequest(format!(
+                "timeseries[{ts_idx}] metadata help_ref {} out of bounds (symbols len {sym_len})",
+                meta.help_ref
+            )));
+        }
+        if (meta.unit_ref as usize) >= sym_len {
+            return Err(IngestError::InvalidRequest(format!(
+                "timeseries[{ts_idx}] metadata unit_ref {} out of bounds (symbols len {sym_len})",
+                meta.unit_ref
+            )));
+        }
+    }
+    for (ex_idx, ex) in ts.exemplars.iter().enumerate() {
+        let (pairs, rem) = ex.labels_refs.as_chunks::<2>();
+        if !rem.is_empty() {
+            return Err(IngestError::InvalidRequest(format!(
+                "timeseries[{ts_idx}] exemplar[{ex_idx}] has odd labels_refs length {}",
+                ex.labels_refs.len()
+            )));
+        }
+        for &[k_sym, v_sym] in pairs {
+            if (k_sym as usize) >= sym_len || (v_sym as usize) >= sym_len {
+                return Err(IngestError::InvalidRequest(format!(
+                    "timeseries[{ts_idx}] exemplar[{ex_idx}] symbol ref ({k_sym}, {v_sym}) out of bounds (symbols len {sym_len})"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -637,6 +678,72 @@ mod tests {
         let out = decoder.decode_request(&mixed).unwrap();
         assert_eq!(out.stats.written_samples, 1);
         assert_eq!(out.stats.skipped_histograms, 1);
+
+        // Out-of-bounds metadata refs and invalid exemplar labels_refs are rejected with 400.
+        for bad_ts in [
+            write_v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                samples: vec![write_v2::Sample {
+                    value: 1.0,
+                    timestamp: 1,
+                    start_timestamp: 0,
+                }],
+                metadata: Some(write_v2::Metadata {
+                    r#type: 1,
+                    help_ref: 99,
+                    unit_ref: 0,
+                }),
+                ..Default::default()
+            },
+            write_v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                samples: vec![write_v2::Sample {
+                    value: 1.0,
+                    timestamp: 1,
+                    start_timestamp: 0,
+                }],
+                metadata: Some(write_v2::Metadata {
+                    r#type: 1,
+                    help_ref: 0,
+                    unit_ref: 99,
+                }),
+                ..Default::default()
+            },
+            write_v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                samples: vec![write_v2::Sample {
+                    value: 1.0,
+                    timestamp: 1,
+                    start_timestamp: 0,
+                }],
+                exemplars: vec![write_v2::Exemplar {
+                    labels_refs: vec![1],
+                    value: 1.0,
+                    timestamp: 1,
+                }],
+                ..Default::default()
+            },
+            write_v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                samples: vec![write_v2::Sample {
+                    value: 1.0,
+                    timestamp: 1,
+                    start_timestamp: 0,
+                }],
+                exemplars: vec![write_v2::Exemplar {
+                    labels_refs: vec![1, 99],
+                    value: 1.0,
+                    timestamp: 1,
+                }],
+                ..Default::default()
+            },
+        ] {
+            let req = make_req(&["", "__name__", "up"], vec![bad_ts]);
+            assert_eq!(
+                decoder.decode_request(&req).unwrap_err().http_status_code(),
+                400
+            );
+        }
     }
 
     #[test]
