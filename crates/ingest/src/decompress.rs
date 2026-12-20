@@ -29,6 +29,9 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Default upper bound for zstd decoder window allocations (8 MiB), matching Go Prometheus
 /// `rwZstdMaxWindowSize` per RFC 8878 / RFC 9659.
 pub const DEFAULT_MAX_ZSTD_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+/// Strict upper bound on raw Snappy block expansion (`Copy-2` emits at most 64 bytes per 3 input
+/// bytes, so no valid Snappy stream can exceed 22x its compressed length).
+const MAX_SNAPPY_EXPANSION_RATIO: usize = 22;
 
 /// Supported compression codings for Remote Write 2.0 request bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,8 +176,19 @@ impl Decompressor {
         self.buf.clear();
         match encoding {
             Compression::Snappy => {
+                if compressed.is_empty() {
+                    return Err(IngestError::Decompress("empty snappy payload".to_owned()));
+                }
                 let decoded_len = snap::raw::decompress_len(compressed)
                     .map_err(|e| IngestError::Decompress(format!("invalid snappy header: {e}")))?;
+                // Reject impossible expansion ratios before allocating so a tiny forged varint
+                // header cannot force a multi-MiB resize and zero-fill.
+                if decoded_len > compressed.len().saturating_mul(MAX_SNAPPY_EXPANSION_RATIO) {
+                    return Err(IngestError::Decompress(format!(
+                        "snappy header declares {decoded_len} bytes from {} compressed bytes",
+                        compressed.len()
+                    )));
+                }
                 if decoded_len > max_decoded_bytes {
                     return Err(IngestError::PayloadTooLarge {
                         limit: max_decoded_bytes,
@@ -282,5 +296,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, payload.as_slice());
+    }
+
+    #[test]
+    fn snappy_rejects_forged_header_without_allocating() {
+        // 5-byte payload whose varint header claims 32 MiB of decoded output.
+        let forged = [0x80, 0x80, 0x80, 0x10, 0xff];
+        let mut dec = Decompressor::new();
+        let err = dec
+            .decompress(
+                Compression::Snappy,
+                &forged,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert_eq!(err.http_status_code(), 400);
+        assert_eq!(dec.buf.capacity(), 0);
     }
 }
