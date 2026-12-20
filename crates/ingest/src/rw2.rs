@@ -221,14 +221,12 @@ impl Rw2Decoder {
         };
 
         for (ts_idx, ts) in req.timeseries.iter().enumerate() {
-            if !ts.samples.is_empty() && !ts.histograms.is_empty() {
+            // Mirror Go storage/remote/write_handler.go: every TimeSeries must carry at least one
+            // float sample or native histogram (exemplar-only series are rejected, while mixed
+            // samples + histograms are allowed).
+            if ts.samples.is_empty() && ts.histograms.is_empty() {
                 return Err(IngestError::InvalidRequest(format!(
-                    "timeseries[{ts_idx}] specifies both float samples and histograms"
-                )));
-            }
-            if ts.samples.is_empty() && ts.histograms.is_empty() && ts.exemplars.is_empty() {
-                return Err(IngestError::InvalidRequest(format!(
-                    "timeseries[{ts_idx}] has no samples, histograms, or exemplars"
+                    "timeseries[{ts_idx}] must contain at least one sample or histogram"
                 )));
             }
             stats.skipped_histograms += ts.histograms.len() as u64;
@@ -599,7 +597,30 @@ mod tests {
             400
         );
 
-        // Both samples and histograms on the same TimeSeries
+        // Empty TimeSeries and exemplar-only TimeSeries are rejected per Go write_handler.go.
+        for bad_ts in [
+            write_v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                ..Default::default()
+            },
+            write_v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                exemplars: vec![write_v2::Exemplar {
+                    labels_refs: vec![],
+                    value: 1.0,
+                    timestamp: 1,
+                }],
+                ..Default::default()
+            },
+        ] {
+            let req = make_req(&["", "__name__", "up"], vec![bad_ts]);
+            assert_eq!(
+                decoder.decode_request(&req).unwrap_err().http_status_code(),
+                400
+            );
+        }
+
+        // Mixed samples and histograms on the same TimeSeries are accepted per Go write_handler.go.
         let mixed = make_req(
             &["", "__name__", "up"],
             vec![write_v2::TimeSeries {
@@ -613,13 +634,9 @@ mod tests {
                 ..Default::default()
             }],
         );
-        assert_eq!(
-            decoder
-                .decode_request(&mixed)
-                .unwrap_err()
-                .http_status_code(),
-            400
-        );
+        let out = decoder.decode_request(&mixed).unwrap();
+        assert_eq!(out.stats.written_samples, 1);
+        assert_eq!(out.stats.skipped_histograms, 1);
     }
 
     #[test]
