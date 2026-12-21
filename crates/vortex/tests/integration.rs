@@ -580,6 +580,62 @@ async fn write_vortex_file_overwrite_and_error_cleanup() {
     assert!(!missing_parent.exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn write_vortex_file_unreadable_dir_preserves_existing_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let session = default_session();
+    let dir = TempTestDir::new();
+    let target = dir.child("part.vortex");
+
+    let mut b1 = ChunkBatchBuilder::new(SchemaConfig::default());
+    b1.push_series("up", [("job", "original")], [Sample::new(1_000, 1.0)])
+        .unwrap();
+    let built1 = b1.finish().unwrap();
+
+    let mut b2 = ChunkBatchBuilder::new(SchemaConfig::default());
+    b2.push_series("up", [("job", "replacement")], [Sample::new(2_000, 2.0)])
+        .unwrap();
+    let built2 = b2.finish().unwrap();
+
+    write_vortex_file(&session, &target, &built1, CompressionPreset::Compact)
+        .await
+        .unwrap();
+
+    let restore = RestoreMode(dir.path().to_path_buf());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+
+    // Skip only when running with privileges (e.g. root) where mode `0300` still permits opening.
+    if std::fs::File::open(dir.path()).is_ok() {
+        return;
+    }
+
+    let err = write_vortex_file(&session, &target, &built2, CompressionPreset::Compact)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied));
+
+    drop(restore);
+    assert_no_temp_files(dir.path());
+
+    let file = open_vortex_file(&session, &target).await.unwrap();
+    let chunks = read_chunks(&file, built1.batch.schema().as_ref()).await;
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(
+        chunks[0].labels,
+        vec![("job".to_owned(), "original".to_owned())]
+    );
+    assert_eq!(chunks[0].samples, vec![Sample::new(1_000, 1.0)]);
+}
+
 #[tokio::test]
 async fn schema_validation_and_reader_error_paths() {
     let session = default_session();

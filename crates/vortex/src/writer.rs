@@ -124,8 +124,10 @@ impl Drop for TempFileGuard {
 /// Atomically writes a [`BuiltBatch`] to a local `.vortex` file via an exclusively created sibling
 /// temporary file, `fsync`, and rename, returning the finalized [`FileMeta`] with `size_bytes` set.
 ///
-/// The parent directory of `path` must already exist; callers own directory creation and syncing
-/// newly created ancestor directories.
+/// The parent directory of `path` must already exist (and on Unix must be readable so it can be
+/// opened for `fsync` before renaming); callers own directory creation and syncing newly created
+/// ancestor directories. If the post-rename directory `fsync` fails, this returns [`Error::Io`]
+/// even though the new file has already replaced `path`.
 pub async fn write_vortex_file(
     session: &VortexSession,
     path: impl AsRef<Path>,
@@ -146,6 +148,17 @@ pub async fn write_vortex_file(
         .arrow()
         .from_arrow_record_batch(built.batch.clone(), built.batch.schema().as_ref())?;
 
+    // Open the parent directory before creating the temp file or renaming so open errors
+    // (such as `PermissionDenied` on a `0300` directory) abort without modifying `path`.
+    #[cfg(unix)]
+    let dir_handle = {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::File::open(dir).await?
+    };
+
     let (mut file, tmp_path) = create_temp_sibling(path).await?;
     let mut guard = TempFileGuard(Some(tmp_path.clone()));
 
@@ -157,13 +170,7 @@ pub async fn write_vortex_file(
     guard.disarm();
 
     #[cfg(unix)]
-    {
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        tokio::fs::File::open(dir).await?.sync_all().await?;
-    }
+    dir_handle.sync_all().await?;
 
     let mut meta = built.meta.clone();
     meta.size_bytes = summary.size();
