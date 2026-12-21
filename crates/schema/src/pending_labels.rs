@@ -83,6 +83,7 @@ impl PendingLabels {
                 end: self.text.len(),
             });
         }
+        let num_pushed = self.labels.len();
         let text = self.text.as_str();
         sort_keep_last(&mut self.labels, first, |label| label.key(text));
         // Empty values only go after deduplication, because they clear earlier values of the key.
@@ -95,7 +96,23 @@ impl PendingLabels {
             }
         }
         self.labels.truncate(kept);
+        if kept < num_pushed {
+            // Rewrite the text of this series, so that dropped labels do not stay in memory.
+            let mut kept_text = String::new();
+            for label in &mut self.labels[first..] {
+                let start = name_end + kept_text.len();
+                kept_text.push_str(&text[label.start..label.end]);
+                *label = LabelSpan {
+                    start,
+                    key_end: start + (label.key_end - label.start),
+                    end: name_end + kept_text.len(),
+                };
+            }
+            self.text.truncate(name_end);
+            self.text.push_str(&kept_text);
+        }
 
+        let text = self.text.as_str();
         let hot_start = self.hot.len();
         let labels = &self.labels[first..];
         self.hot.extend(hot_labels.iter().map(|hot| {
@@ -233,6 +250,9 @@ mod tests {
         );
         let b = pending.push("b", [("empty", ""), ("pod", "p-2")], &hot);
         let c = pending.push("c", [], &hot);
+
+        // Text of dropped labels is not kept.
+        assert_eq!(pending.text, "ahandler/jobnewpodp-1bpodp-2c");
 
         assert_eq!(
             [pending.name(a), pending.name(b), pending.name(c)],
