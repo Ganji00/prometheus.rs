@@ -8,6 +8,7 @@
 mod batch;
 mod budget;
 mod build;
+mod chunk_batch;
 mod error;
 mod flush;
 mod log;

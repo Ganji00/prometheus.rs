@@ -14,6 +14,7 @@ categories = ["database-implementations"]
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
+parquet-variant = { workspace = true }
 prometheus-schema = { workspace = true }
 thiserror = { workspace = true }
 

@@ -27,6 +27,7 @@ use prometheus_schema::{BuiltBatch, Sample, SchemaConfig, SeriesBatchBuilder};
 use crate::batch::BatchLayout;
 use crate::budget::Budget;
 use crate::build::SeriesCounts;
+use crate::chunk_batch::resolve_chunk_batch;
 use crate::log::{Log, SEGMENT_LEN, Segment, Table};
 use crate::series::{CanonicalLabels, SeriesRef, SeriesRegistry, SlotStates};
 use crate::{Error, Result, SealedTable, Snapshot};
@@ -548,6 +549,45 @@ impl Appender<'_> {
             &samples.values,
         );
         Ok(samples.series.len())
+    }
+
+    /// Stages the samples of a canonical `chunk_hot_variant_v1` [`RecordBatch`], and returns how
+    /// many samples were staged.
+    ///
+    /// Registers each chunk row's series once (reading shredded hot labels directly from `Utf8View`
+    /// and residual labels from `Variant`), then copies each row's timestamp and value slices
+    /// directly into staged segments. Fails like [`append`](Self::append) and
+    /// [`MemTable::register`], or with [`Error::InvalidBatch`], staging either all samples or none.
+    pub fn append_chunk_batch(&mut self, batch: &RecordBatch) -> Result<usize> {
+        let resolved = resolve_chunk_batch(batch, |name, labels| {
+            // This reference needs no check: while this appender runs, the slot is not freed.
+            self.table
+                .register(name, labels.iter().copied())
+                .map(|series| series.index)
+        })?;
+        if resolved.total_samples == 0 {
+            return Ok(0);
+        }
+        // Allocate every required segment up front so staging is all-or-nothing.
+        let mut segments = self.allocate(resolved.total_samples)?.into_iter();
+        for chunk in &resolved.chunks {
+            let mut timestamps = &resolved.timestamps[chunk.start..chunk.end];
+            let mut values = &resolved.values[chunk.start..chunk.end];
+            while !values.is_empty() {
+                if self.staged.last().is_none_or(|last| last.room() == 0) {
+                    self.staged.extend(segments.next());
+                }
+                let Some(last) = self.staged.last_mut() else {
+                    unreachable!("allocated enough segments");
+                };
+                let fits = last.room().min(values.len());
+                let (now_ts, later_ts) = timestamps.split_at(fits);
+                let (now_vals, later_vals) = values.split_at(fits);
+                last.extend(std::iter::repeat_n(chunk.slot, fits), now_ts, now_vals);
+                (timestamps, values) = (later_ts, later_vals);
+            }
+        }
+        Ok(resolved.total_samples)
     }
 
     #[inline]

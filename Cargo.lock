@@ -3115,6 +3115,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-schema",
  "benchfmt",
+ "parquet-variant",
  "prometheus-schema",
  "thiserror",
 ]
