@@ -1897,7 +1897,55 @@ mod tests {
             .with_max_expanded_label_bytes(32 * 1024)
             .unwrap();
         let mut ok_decoder = Rw2Decoder::new(ok_cfg);
-        let out = ok_decoder.decode_protobuf(&wire).unwrap();
-        assert_eq!(out.batch.num_rows(), 16);
+        let ok_decoder_out = ok_decoder.decode_protobuf(&wire).unwrap();
+        assert_eq!(ok_decoder_out.batch.num_rows(), 16);
+    }
+
+    #[test]
+    fn validates_rw2_config_builders_and_accessors() {
+        let ingest = IngestConfig::default()
+            .with_replica_labels(["replica"])
+            .unwrap();
+        let cfg = Rw2Config::default()
+            .with_ingest(ingest.clone())
+            .with_max_body_bytes(4096)
+            .unwrap()
+            .with_max_compressed_bytes(2048)
+            .unwrap()
+            .with_max_decoded_bytes(8192)
+            .unwrap()
+            .with_max_zstd_window_bytes(2048)
+            .unwrap()
+            .with_max_expanded_label_bytes(16_384)
+            .unwrap();
+        assert_eq!(cfg.ingest(), &ingest);
+        assert_eq!(cfg.max_compressed_bytes(), 2048);
+        assert_eq!(cfg.max_decoded_bytes(), 8192);
+        assert_eq!(cfg.max_zstd_window_bytes(), 2048);
+        assert_eq!(cfg.max_expanded_label_bytes(), 16_384);
+
+        let body_cfg = Rw2Config::default().with_max_body_bytes(1024).unwrap();
+        assert_eq!(body_cfg.max_compressed_bytes(), 1024);
+        assert_eq!(body_cfg.max_decoded_bytes(), 1024);
+
+        for err in [
+            Rw2Config::default().with_max_body_bytes(0).unwrap_err(),
+            Rw2Config::default()
+                .with_max_compressed_bytes(0)
+                .unwrap_err(),
+            Rw2Config::default().with_max_decoded_bytes(0).unwrap_err(),
+            Rw2Config::default()
+                .with_max_zstd_window_bytes(0)
+                .unwrap_err(),
+            Rw2Config::default()
+                .with_max_zstd_window_bytes(MIN_ZSTD_WINDOW_BYTES - 1)
+                .unwrap_err(),
+            Rw2Config::default()
+                .with_max_expanded_label_bytes(0)
+                .unwrap_err(),
+        ] {
+            assert!(matches!(err, IngestError::InvalidConfig(_)), "got: {err:?}");
+            assert_eq!(err.http_status_code(), 500);
+        }
     }
 }

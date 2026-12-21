@@ -632,6 +632,9 @@ mod tests {
             "application/x-protobuf;proto=io.prometheus.write.v2.Request;;",
             "application/x-protobuf\u{00a0};proto=io.prometheus.write.v2.Request",
             "application/x-protobuf;proto=io.prometheus.write.v2.Request\r\n",
+            "application/x-protobuf;proto=\"\"",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request\"",
+            "application/x-protobuf;proto=\"io.prometheus.\"write.v2.Request\"",
             "application/x-protobuf;proto=\"io.prometheus.write.v2.Request",
             "application/x-protobuf;proto",
         ] {
