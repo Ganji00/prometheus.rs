@@ -167,10 +167,12 @@ struct TempTestDir(PathBuf);
 impl TempTestDir {
     fn new() -> Self {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        Self(std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(format!(
             "prometheus_vortex_test_{}_{seq}",
             std::process::id()
-        )))
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
     }
 
     fn path(&self) -> &Path {
@@ -556,13 +558,25 @@ async fn write_vortex_file_overwrite_and_error_cleanup() {
     assert!(matches!(err, Error::Io(_)));
     assert_no_temp_files(dir.path());
 
-    // Invalid path without a filename fails before creating parent directories.
+    // Invalid path without a filename fails with InvalidInput without creating parent directories.
     let missing_parent = dir.child("should_not_exist");
     let invalid_path = missing_parent.join("..");
     let err = write_vortex_file(&session, &invalid_path, &built1, CompressionPreset::Compact)
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Io(_)));
+    assert!(matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput));
+    assert!(!missing_parent.exists());
+
+    // Missing parent directory fails with NotFound without creating it.
+    let err = write_vortex_file(
+        &session,
+        missing_parent.join("part.vortex"),
+        &built1,
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound));
     assert!(!missing_parent.exists());
 }
 

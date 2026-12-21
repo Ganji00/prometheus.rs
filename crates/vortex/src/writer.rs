@@ -123,6 +123,9 @@ impl Drop for TempFileGuard {
 
 /// Atomically writes a [`BuiltBatch`] to a local `.vortex` file via an exclusively created sibling
 /// temporary file, `fsync`, and rename, returning the finalized [`FileMeta`] with `size_bytes` set.
+///
+/// The parent directory of `path` must already exist; callers own directory creation and syncing
+/// newly created ancestor directories.
 pub async fn write_vortex_file(
     session: &VortexSession,
     path: impl AsRef<Path>,
@@ -142,12 +145,6 @@ pub async fn write_vortex_file(
     let arr: VxArrayRef = session
         .arrow()
         .from_arrow_record_batch(built.batch.clone(), built.batch.schema().as_ref())?;
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent).await?;
-    }
 
     let (mut file, tmp_path) = create_temp_sibling(path).await?;
     let mut guard = TempFileGuard(Some(tmp_path.clone()));
