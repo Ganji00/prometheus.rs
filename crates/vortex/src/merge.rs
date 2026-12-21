@@ -438,11 +438,7 @@ pub fn merge_overlapping_batches(
             "at least one batch is required".to_owned(),
         ));
     }
-    if max_samples_per_chunk == Some(0) {
-        return Err(Error::InvalidMerge(
-            "max_samples_per_chunk must be greater than 0".to_owned(),
-        ));
-    }
+    validate_max_samples(max_samples_per_chunk)?;
 
     let target_schema = batches[0].schema();
     let hot_labels = validate_schema(target_schema.as_ref())?;
@@ -699,6 +695,19 @@ pub async fn merge_overlapping_buffers(
             "at least one buffer is required".to_owned(),
         ));
     }
+    validate_max_samples(max_samples_per_chunk)?;
+    let target_schema = &buffers[0].1;
+    let target_hot = validate_schema(target_schema.as_ref())?;
+    validate_merge_schema_fields(target_schema.as_ref())?;
+    for (idx, (_, schema)) in buffers.iter().enumerate().skip(1) {
+        validate_matching_schema(
+            target_schema.as_ref(),
+            &target_hot,
+            schema.as_ref(),
+            "buffer",
+            idx,
+        )?;
+    }
 
     let mut all_batches = Vec::with_capacity(buffers.len());
     for (bytes, schema) in buffers {
@@ -757,7 +766,9 @@ async fn load_and_merge_files<P: AsRef<Path>>(
             "at least one input file is required".to_owned(),
         ));
     }
+    validate_max_samples(max_samples_per_chunk)?;
     validate_schema(schema)?;
+    validate_merge_schema_fields(schema)?;
     let schema_ref = Arc::new(schema.clone());
 
     let mut all_batches = Vec::with_capacity(inputs.len());
@@ -772,6 +783,15 @@ async fn load_and_merge_files<P: AsRef<Path>>(
     }
 
     merge_overlapping_batches(&all_batches, max_samples_per_chunk)
+}
+
+fn validate_max_samples(max_samples_per_chunk: Option<usize>) -> Result<()> {
+    if max_samples_per_chunk == Some(0) {
+        return Err(Error::InvalidMerge(
+            "max_samples_per_chunk must be greater than 0".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Decodes a row's residual Variant `labels.value` object into sorted non-empty `(key, value)`
