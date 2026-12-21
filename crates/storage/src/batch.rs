@@ -116,33 +116,101 @@ impl BatchLayout {
         self
     }
 
-    /// Converts a batch to columns of samples. Calls `register` with the metric name and labels of
-    /// each run of rows with the same series.
-    pub(crate) fn resolve<'a>(
-        &self,
-        batch: &'a RecordBatch,
-        mut register: impl FnMut(&str, &[(&str, &str)]) -> Result<u32>,
-    ) -> Result<ResolvedSamples<'a>> {
+    /// Finds and converts the columns of a batch, which fails if they do not match the layout.
+    pub(crate) fn columns<'a>(&'a self, batch: &'a RecordBatch) -> Result<Columns<'a>> {
         let value = column(batch, &self.value)?;
         // Rows without a value have no sample. Their timestamps do not matter, and they must not
         // register a series either.
         let nulls = value.nulls().filter(|nulls| nulls.null_count() > 0);
         let timestamp = column(batch, &self.timestamp)?;
-        let mut timestamps = timestamps_ms(&self.timestamp, timestamp, nulls)?;
-        let mut values = float_values(&self.value, value)?;
+        let timestamps = timestamps_ms(&self.timestamp, timestamp, nulls)?;
+        let values = float_values(&self.value, value)?;
         let name = match &self.name {
-            MetricName::Column(name) => Some(StringColumn::new(name, column(batch, name)?)?),
-            MetricName::Constant(_) => None,
+            MetricName::Column(name) => {
+                Name::Column(StringColumn::new(name, name, column(batch, name)?)?)
+            }
+            MetricName::Constant(name) => Name::Constant(name),
         };
-        let labels = self.label_columns(batch)?;
+        Ok(Columns {
+            name,
+            labels: self.label_columns(batch)?,
+            timestamps,
+            values,
+            nulls,
+        })
+    }
 
+    /// Returns the label columns sorted by label, which is the order that registering needs.
+    fn label_columns<'a>(&'a self, batch: &'a RecordBatch) -> Result<Vec<StringColumn<'a>>> {
+        let mut columns = match &self.labels {
+            Some(labels) => labels
+                .iter()
+                .map(|(name, label)| StringColumn::new(name, label, column(batch, name)?))
+                .collect::<Result<Vec<_>>>()?,
+            None => {
+                let used = |name: &String| {
+                    *name == self.timestamp
+                        || *name == self.value
+                        || matches!(&self.name, MetricName::Column(column) if column == name)
+                };
+                let fields = batch.schema_ref().fields().iter().zip(batch.columns());
+                fields
+                    .filter(|(field, _)| !used(field.name()))
+                    .map(|(field, array)| StringColumn::new(field.name(), field.name(), array))
+                    .collect::<Result<Vec<_>>>()?
+            }
+        };
+        columns.sort_by_key(|column| column.label);
+        Ok(columns)
+    }
+}
+
+enum Name<'a> {
+    Column(StringColumn<'a>),
+    Constant(&'a str),
+}
+
+/// Columns of a batch, one entry per row.
+pub(crate) struct Columns<'a> {
+    name: Name<'a>,
+    /// Sorted by label.
+    labels: Vec<StringColumn<'a>>,
+    timestamps: Cow<'a, [i64]>,
+    values: Cow<'a, [f64]>,
+    /// Rows that are null here have no sample. `None` if there are none.
+    nulls: Option<&'a NullBuffer>,
+}
+
+impl<'a> Columns<'a> {
+    /// Returns the number of samples.
+    pub(crate) fn num_samples(&self) -> usize {
+        self.values.len() - self.nulls.map_or(0, NullBuffer::null_count)
+    }
+
+    /// Finds the series of each sample. Calls `register` with the metric name and labels of each run
+    /// of rows with the same series.
+    pub(crate) fn resolve(
+        self,
+        mut register: impl FnMut(&str, &[(&str, &str)]) -> Result<u32>,
+    ) -> Result<ResolvedSamples<'a>> {
+        let Self {
+            name,
+            labels,
+            mut timestamps,
+            mut values,
+            nulls,
+        } = self;
         // Find where series change one column at a time, which is much faster than comparing rows.
-        let mut changes = vec![false; batch.num_rows()];
-        for column in name.iter().chain(&labels) {
+        let mut changes = vec![false; values.len()];
+        let name_column = match &name {
+            Name::Column(column) => Some(column),
+            Name::Constant(_) => None,
+        };
+        for column in name_column.into_iter().chain(&labels) {
             column.mark_changes(&mut changes);
         }
 
-        let mut series = Vec::with_capacity(batch.num_rows());
+        let mut series = Vec::with_capacity(values.len());
         let mut pairs = Vec::with_capacity(labels.len());
         let mut current = None;
         for (row, changed) in changes.into_iter().enumerate() {
@@ -157,10 +225,9 @@ impl BatchLayout {
                 None => {
                     pairs.clear();
                     pairs.extend(labels.iter().map(|c| (c.label, c.value(row))));
-                    let name = match (&self.name, &name) {
-                        (MetricName::Constant(name), _) => name,
-                        (_, Some(name)) => name.value(row),
-                        (_, None) => "",
+                    let name = match &name {
+                        Name::Column(column) => column.value(row),
+                        Name::Constant(name) => name,
                     };
                     register(name, &pairs)?
                 }
@@ -177,30 +244,6 @@ impl BatchLayout {
             timestamps,
             values,
         })
-    }
-
-    /// Returns the label columns sorted by label, which is the order that registering needs.
-    fn label_columns<'a>(&'a self, batch: &'a RecordBatch) -> Result<Vec<StringColumn<'a>>> {
-        let mut columns = match &self.labels {
-            Some(labels) => labels
-                .iter()
-                .map(|(name, label)| StringColumn::new(label, column(batch, name)?))
-                .collect::<Result<Vec<_>>>()?,
-            None => {
-                let used = |name: &String| {
-                    *name == self.timestamp
-                        || *name == self.value
-                        || matches!(&self.name, MetricName::Column(column) if column == name)
-                };
-                let fields = batch.schema_ref().fields().iter().zip(batch.columns());
-                fields
-                    .filter(|(field, _)| !used(field.name()))
-                    .map(|(field, array)| StringColumn::new(field.name(), array))
-                    .collect::<Result<Vec<_>>>()?
-            }
-        };
-        columns.sort_by_key(|column| column.label);
-        Ok(columns)
     }
 }
 
@@ -227,7 +270,8 @@ enum Strings<'a> {
 }
 
 impl<'a> StringColumn<'a> {
-    fn new(label: &'a str, array: &'a dyn Array) -> Result<Self> {
+    /// `column` is the name of the column in the batch, for errors.
+    fn new(column: &str, label: &'a str, array: &'a dyn Array) -> Result<Self> {
         let dictionary = array.as_any_dictionary_opt();
         let strings = match dictionary {
             Some(dictionary) => dictionary.values().as_ref(),
@@ -237,7 +281,7 @@ impl<'a> StringColumn<'a> {
             DataType::Utf8 => Strings::Utf8(strings.as_string()),
             DataType::LargeUtf8 => Strings::LargeUtf8(strings.as_string()),
             DataType::Utf8View => Strings::Utf8View(strings.as_string_view()),
-            _ => return Err(unsupported(label, array, "strings")),
+            _ => return Err(unsupported(column, array, "strings")),
         };
         // Normalizing keys panics for an empty dictionary, whose rows can only be null.
         let keys = dictionary.map(|dictionary| {
@@ -400,7 +444,7 @@ mod tests {
     /// Returns the registered series, and the samples with indexes into them.
     fn resolve(layout: &BatchLayout, batch: &RecordBatch) -> Result<(Vec<Series>, Samples)> {
         let mut registered: Vec<Series> = Vec::new();
-        let samples = layout.resolve(batch, |name, labels| {
+        let samples = layout.columns(batch)?.resolve(|name, labels| {
             let labels = labels.iter().map(|(k, v)| ((*k).into(), (*v).into()));
             registered.push((name.into(), labels.collect()));
             Ok(registered.len() as u32 - 1)
@@ -479,6 +523,45 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_series_of_rows_after_nulls() {
+        let layout = BatchLayout::new(MetricName::Constant("m".into()), "ts", "value");
+        // The run of `b` starts with a row that has no sample.
+        let batch_with_null_value = batch(vec![
+            ("ts", Arc::new(Int64Array::from(vec![1, 2, 3]))),
+            ("host", Arc::new(StringArray::from(vec!["a", "b", "b"]))),
+            (
+                "value",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
+            ),
+        ]);
+        let (registered, samples) = resolve(&layout, &batch_with_null_value).unwrap();
+        let hosts = [[("host", "a")], [("host", "b")]];
+        assert_eq!(registered, hosts.map(|labels| series("m", &labels)));
+        assert_eq!(samples, [(0, 1, 1.0), (1, 3, 3.0)]);
+
+        // Null keys look like key 0, which has a value here.
+        let resolve_dictionary = |keys: Vec<Option<i8>>, values: Vec<&str>| {
+            let rows = keys.len() as i64;
+            let hosts =
+                DictionaryArray::new(Int8Array::from(keys), Arc::new(StringArray::from(values)));
+            let batch = batch(vec![
+                ("ts", Arc::new(Int64Array::from_iter_values(0..rows))),
+                ("host", Arc::new(hosts)),
+                ("value", Arc::new(Int64Array::from_iter_values(0..rows))),
+            ]);
+            resolve(&layout, &batch).unwrap()
+        };
+        let (registered, samples) = resolve_dictionary(vec![Some(0), None, Some(0)], vec!["a"]);
+        let hosts = [[("host", "a")], [("host", "")], [("host", "a")]];
+        assert_eq!(registered, hosts.map(|labels| series("m", &labels)));
+        assert_eq!(samples, [(0, 0, 0.0), (1, 1, 1.0), (2, 2, 2.0)]);
+
+        let (registered, samples) = resolve_dictionary(vec![None, None], vec![]);
+        assert_eq!(registered, [series("m", &[("host", "")])]);
+        assert_eq!(samples, [(0, 0, 0.0), (0, 1, 1.0)]);
+    }
+
+    #[test]
     fn ignores_timestamps_of_rows_without_a_value() {
         let layout = BatchLayout::new(MetricName::Constant("m".into()), "ts", "value");
         let resolve = |values: Vec<Option<i64>>| {
@@ -529,5 +612,18 @@ mod tests {
             let err = resolve(&layout, &batch(columns.collect())).unwrap_err();
             assert!(err.to_string().contains(message), "{err}");
         }
+
+        // Errors name the column, not the label it becomes.
+        let layout = layout.with_labels([("host_id", "instance")]);
+        let batch = batch(vec![
+            ("ts", Arc::clone(&ok)),
+            ("value", Arc::clone(&ok)),
+            ("host_id", ok),
+        ]);
+        let err = resolve(&layout, &batch).unwrap_err();
+        assert!(
+            err.to_string().contains("`host_id` must contain strings"),
+            "{err}"
+        );
     }
 }

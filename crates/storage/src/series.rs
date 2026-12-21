@@ -42,18 +42,18 @@ pub struct SeriesRef {
 
 /// Borrowed label set in canonical form: non-empty values, sorted by unique key, no `__name__`.
 #[derive(Debug)]
-pub(crate) struct CanonicalLabels<'a> {
-    name: &'a str,
-    labels: Vec<(&'a str, &'a str)>,
+pub(crate) struct CanonicalLabels<'n, 'l> {
+    name: &'n str,
+    labels: Vec<(&'l str, &'l str)>,
     series_id: u64,
 }
 
-impl<'a> CanonicalLabels<'a> {
+impl<'n, 'l> CanonicalLabels<'n, 'l> {
     /// Applies the rules of `SeriesBatchBuilder::push`: the last value of a repeated key wins,
     /// and empty values remove the label.
     pub(crate) fn new(
-        name: &'a str,
-        labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+        name: &'n str,
+        labels: impl IntoIterator<Item = (&'l str, &'l str)>,
     ) -> Result<Self> {
         if name.is_empty() {
             return Err(Error::EmptyMetricName);
@@ -81,6 +81,26 @@ impl<'a> CanonicalLabels<'a> {
             series_id,
         })
     }
+
+    /// Returns the name, then each key and value.
+    fn parts(&self) -> impl Iterator<Item = &str> {
+        let labels = self.labels.iter().flat_map(|&(k, v)| [k, v]);
+        std::iter::once(self.name).chain(labels)
+    }
+
+    /// Returns the length of all parts together.
+    fn text_len(&self) -> usize {
+        self.parts().map(str::len).sum()
+    }
+
+    /// Returns the memory that [`SeriesLabels::new`] will use, or an error if the text is too long.
+    fn owned_bytes(&self) -> Result<usize> {
+        let text_len = self.text_len();
+        if u32::try_from(text_len).is_err() {
+            return Err(Error::LimitExceeded("label set size"));
+        }
+        Ok(SeriesLabels::size(text_len, 1 + 2 * self.labels.len()))
+    }
 }
 
 /// Owned canonical label set, with all strings back to back in one allocation.
@@ -92,25 +112,18 @@ pub(crate) struct SeriesLabels {
 }
 
 impl SeriesLabels {
-    fn new(canonical: &CanonicalLabels<'_>) -> Result<Self> {
-        let parts = || {
-            let labels = canonical.labels.iter().flat_map(|&(k, v)| [k, v]);
-            std::iter::once(canonical.name).chain(labels)
-        };
-        let len = parts().map(str::len).sum();
-        if u32::try_from(len).is_err() {
-            return Err(Error::LimitExceeded("label set size"));
-        }
-        let mut text = String::with_capacity(len);
+    /// Copies labels for which [`CanonicalLabels::owned_bytes`] has succeeded.
+    fn new(canonical: &CanonicalLabels<'_, '_>) -> Self {
+        let mut text = String::with_capacity(canonical.text_len());
         let mut ends = Vec::with_capacity(1 + 2 * canonical.labels.len());
-        for part in parts() {
+        for part in canonical.parts() {
             text.push_str(part);
             ends.push(text.len() as u32);
         }
-        Ok(Self {
+        Self {
             text: text.into_boxed_str(),
             ends: ends.into_boxed_slice(),
-        })
+        }
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -134,10 +147,14 @@ impl SeriesLabels {
 
     /// Returns the memory of this label set.
     fn bytes(&self) -> usize {
-        self.text.len() + size_of_val(&*self.ends) + LABELS_OVERHEAD_BYTES
+        Self::size(self.text.len(), self.ends.len())
     }
 
-    fn matches(&self, other: &CanonicalLabels<'_>) -> bool {
+    fn size(text_len: usize, num_ends: usize) -> usize {
+        text_len + num_ends * size_of::<u32>() + LABELS_OVERHEAD_BYTES
+    }
+
+    fn matches(&self, other: &CanonicalLabels<'_, '_>) -> bool {
         self.name() == other.name && self.iter().eq(other.labels.iter().copied())
     }
 }
@@ -241,7 +258,6 @@ impl Slot {
 /// anymore.
 #[derive(Debug)]
 pub(crate) struct SeriesRegistry {
-    budget: Budget,
     by_id: HashMap<u64, u32, BuildHasherDefault<SeriesIdHasher>>,
     slots: Vec<Slot>,
     states: Arc<SlotStates>,
@@ -251,18 +267,20 @@ pub(crate) struct SeriesRegistry {
     free: BinaryHeap<Reverse<u32>>,
     /// Slots that were retired together. Some may have been revived since.
     retired: Vec<u32>,
+    /// Last, so that it is dropped after everything that it counts is freed.
+    budget: Budget,
 }
 
 impl SeriesRegistry {
     pub(crate) fn new(budget: Budget) -> Self {
         Self {
-            budget,
             by_id: HashMap::default(),
             slots: Vec::new(),
             states: Arc::new(SlotStates::new()),
             num_states: 0,
             free: BinaryHeap::new(),
             retired: Vec::new(),
+            budget,
         }
     }
 
@@ -273,7 +291,7 @@ impl SeriesRegistry {
     /// Returns the slot and state of a registered series, unless it is retired.
     pub(crate) fn get(
         &self,
-        labels: &CanonicalLabels<'_>,
+        labels: &CanonicalLabels<'_, '_>,
         now_ms: u64,
     ) -> Result<Option<(u32, u32)>> {
         let Some(index) = self.find(labels)? else {
@@ -290,7 +308,7 @@ impl SeriesRegistry {
     /// Returns the slot and state of a series, adding or reviving it if necessary.
     pub(crate) fn get_or_insert(
         &mut self,
-        labels: &CanonicalLabels<'_>,
+        labels: &CanonicalLabels<'_, '_>,
         now_ms: u64,
     ) -> Result<(u32, u32)> {
         let index = match self.find(labels)? {
@@ -303,7 +321,7 @@ impl SeriesRegistry {
         Ok((index, state))
     }
 
-    fn find(&self, labels: &CanonicalLabels<'_>) -> Result<Option<u32>> {
+    fn find(&self, labels: &CanonicalLabels<'_, '_>) -> Result<Option<u32>> {
         let Some(&index) = self.by_id.get(&labels.series_id) else {
             return Ok(None);
         };
@@ -317,8 +335,7 @@ impl SeriesRegistry {
         }
     }
 
-    fn insert(&mut self, labels: &CanonicalLabels<'_>) -> Result<u32> {
-        let owned = SeriesLabels::new(labels)?;
+    fn insert(&mut self, labels: &CanonicalLabels<'_, '_>) -> Result<u32> {
         let slot_bytes = if !self.free.is_empty() {
             0
         } else if self.slots.len() < self.num_states {
@@ -326,17 +343,18 @@ impl SeriesRegistry {
         } else {
             SLOT_BYTES
         };
-        if self.slots.len() > u32::MAX as usize {
+        if self.free.is_empty() && self.slots.len() >= u32::MAX as usize {
             return Err(Error::LimitExceeded("number of series"));
         }
+        // Reserve before copying the labels, so that a full table rejects series without allocating.
         self.budget
-            .reserve(owned.bytes() + slot_bytes)
+            .reserve(labels.owned_bytes()? + slot_bytes)
             .map_err(|exceeded| match exceeded {
                 Exceeded::Own => Error::SeriesFull,
                 Exceeded::Parent => Error::TotalFull,
             })?;
         let slot = Slot {
-            labels: Some(Arc::new(owned)),
+            labels: Some(Arc::new(SeriesLabels::new(labels))),
             series_id: labels.series_id,
             last_used: AtomicU64::new(0),
         };
@@ -369,7 +387,7 @@ impl SeriesRegistry {
     /// Retires series that had been idle for `idle_timeout` at `now_ms`. Returns true if there are any.
     pub(crate) fn retire_idle(&mut self, now_ms: u64, idle_timeout: Duration) -> bool {
         debug_assert!(!self.has_retired());
-        for (index, slot) in (0..).zip(&mut self.slots) {
+        for (slot, index) in self.slots.iter_mut().zip(0..) {
             let idle_ms = now_ms.saturating_sub(*slot.last_used.get_mut());
             if slot.labels.is_some() && Duration::from_millis(idle_ms) >= idle_timeout {
                 self.states.set(index, self.states.get(index) | RETIRED);
@@ -479,7 +497,8 @@ mod tests {
         let canonical = CanonicalLabels::new("up", raw).unwrap();
         assert_eq!(canonical.series_id, compute_series_id("up", raw));
 
-        let owned = SeriesLabels::new(&canonical).unwrap();
+        let owned = SeriesLabels::new(&canonical);
+        assert_eq!(owned.bytes(), canonical.owned_bytes().unwrap());
         assert_eq!(owned.name(), "up");
         assert_eq!(
             owned.iter().collect::<Vec<_>>(),
@@ -488,7 +507,7 @@ mod tests {
         assert!(owned.matches(&canonical));
     }
 
-    fn labels(name: &str) -> CanonicalLabels<'_> {
+    fn labels(name: &str) -> CanonicalLabels<'_, 'static> {
         CanonicalLabels::new(name, [("job", "api")]).unwrap()
     }
 
@@ -509,7 +528,7 @@ mod tests {
 
     #[test]
     fn stops_adding_series_at_the_limit() {
-        let label_bytes = SeriesLabels::new(&labels("a")).unwrap().bytes();
+        let label_bytes = labels("a").owned_bytes().unwrap();
         let limit = 2 * (label_bytes + SLOT_BYTES);
         let mut registry = SeriesRegistry::new(Budget::new(limit, None));
         registry.get_or_insert(&labels("a"), 0).unwrap();
@@ -550,7 +569,7 @@ mod tests {
     #[test]
     fn shrinks_after_a_spike_without_reviving_old_references() {
         let names: Vec<String> = (0..1_000).map(|i| format!("m{i:03}")).collect();
-        let label_bytes = SeriesLabels::new(&labels(&names[0])).unwrap().bytes();
+        let label_bytes = labels(&names[0]).owned_bytes().unwrap();
         let mut registry = SeriesRegistry::new(Budget::new(usize::MAX, None));
         let add = |registry: &mut SeriesRegistry, name: usize| {
             registry.get_or_insert(&labels(&names[name]), 0).unwrap()

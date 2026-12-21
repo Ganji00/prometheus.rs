@@ -263,8 +263,8 @@ fn main() {
                 b.set_bytes((samples * size_of::<Sample>()) as u64);
                 b.reset_timer();
                 while b.keep_running() {
-                    for built in table.snapshot() {
-                        black_box(built.expect("build batch"));
+                    for table in table.snapshot() {
+                        black_box(table.build().expect("build batch"));
                     }
                 }
             },
@@ -281,8 +281,7 @@ fn main() {
             for s in &series[..spike] {
                 s.register(&table);
             }
-            // The first call retires the series, the second one frees them.
-            table.rotate();
+            // Evicts the series.
             table.rotate();
             b.report_allocs();
             b.reset_timer();

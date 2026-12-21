@@ -37,8 +37,8 @@ impl SeriesCounts {
         for &slot in table.segments().flat_map(Segment::series) {
             by_slot[slot as usize] += 1;
         }
-        let with_samples = (0..).zip(&by_slot).filter(|&(_, &count)| count > 0);
-        let slots = with_samples.map(|(slot, _)| slot).collect();
+        let with_samples = by_slot.iter().zip(0..).filter(|&(&count, _)| count > 0);
+        let slots = with_samples.map(|(_, slot)| slot).collect();
         Self { by_slot, slots }
     }
 

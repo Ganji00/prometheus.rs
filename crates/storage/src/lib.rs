@@ -17,7 +17,7 @@ mod tenants;
 
 pub use batch::{BatchLayout, MetricName};
 pub use error::{Error, Result};
-pub use flush::{SealedTable, Snapshot};
+pub use flush::{SealedTable, Snapshot, SnapshotTable};
 pub use mem_table::{Appender, Limits, MemTable};
 pub use series::SeriesRef;
 pub use tenants::{TenantLimits, Tenants};

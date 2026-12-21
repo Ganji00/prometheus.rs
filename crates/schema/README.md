@@ -20,5 +20,5 @@ Each row holds one chronological sample chunk for a single time series:
 
 ## Building batches
 
-- `ChunkBatchBuilder` takes the samples of one series at a time, and can split its output into several batches.
+- `ChunkBatchBuilder` takes the samples of one series at a time and splits long series into multiple chunk rows within a batch.
 - `SeriesBatchBuilder` takes whole sample columns and moves them into the batch without copying. Push the labels of all series first, then write the samples in the order that `sort` returns.

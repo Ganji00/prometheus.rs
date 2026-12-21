@@ -42,6 +42,8 @@ while let Some(sealed) = table.next_flush() {
 
 Commits are visible to every snapshot that starts after `commit` returns. Snapshots see each commit completely or not at all, and do not change.
 
+A snapshot returns one `SnapshotTable` per table, with the same `id` as the `SealedTable` it is flushed from. Readers that also query storage can use it to skip tables that are already there, and to let the newer of two samples with the same timestamp win.
+
 ### Limits
 
 `Limits` is a hard bound on the memory of samples (staged, committed, sealed, or held by snapshots) and of series labels. Nothing blocks, and committed samples are never discarded. Instead:

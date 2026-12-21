@@ -266,16 +266,45 @@ mod tests {
         a.next_flush().unwrap().finish();
         assert!(matches!(fill(&b, up_b), (4, Error::TotalFull)));
 
-        // `a` is empty, but still has a retired series and is in use.
+        // `a` is empty, but in use.
         tenants.remove_unused();
         assert_eq!(tenants.tables().len(), 2);
-        a.rotate();
         drop(a);
         tenants.remove_unused();
         let left: Vec<_> = tenants.tables().into_iter().map(|(t, _)| t).collect();
         assert_eq!(left, [Arc::from("b")]);
         assert_eq!(tenants.total_bytes(), b.sample_bytes() + b.series_bytes());
         drop((b, tenants));
+    }
+
+    #[test]
+    fn tenants_with_series_or_samples_are_not_removed() {
+        let tenants = tenants(usize::MAX);
+        let is_kept = || {
+            tenants.remove_unused();
+            tenants.get("a").is_some()
+        };
+        // No reference to the table is left at any check.
+        let table = || tenants.table("a").unwrap();
+        let up = table().register("up", []).unwrap();
+        assert!(is_kept(), "has a series");
+
+        let table_a = table();
+        let mut appender = table_a.appender();
+        appender.append(up, Sample::new(1, 1.0)).unwrap();
+        appender.commit();
+        drop(table_a);
+        assert!(is_kept(), "has samples");
+
+        let snapshot = table().snapshot();
+        table().rotate();
+        table().next_flush().unwrap().finish();
+        assert!(table().is_empty());
+        assert!(is_kept(), "has samples in a snapshot");
+        drop(snapshot);
+        table().rotate();
+        assert!(!is_kept());
+        assert_eq!(tenants.total_bytes(), 0);
     }
 
     #[test]
@@ -289,8 +318,6 @@ mod tests {
             let sealed = table.next_flush().unwrap();
             let id = sealed.id();
             sealed.finish();
-            // Frees the series that finishing has retired.
-            table.rotate();
             id
         };
         assert_eq!([flush("a"), flush("a"), flush("b")], [0, 1, 0]);

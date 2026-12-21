@@ -484,6 +484,29 @@ mod tests {
     }
 
     #[test]
+    fn commits_are_flushed_until_the_oldest_table_started() {
+        let budget = Arc::new(Budget::new(100 * SEGMENT_BYTES, None));
+        let mut log = Log::new(SEGMENT_LEN, 0);
+        assert_eq!(log.flushed_until_ms(5), 5);
+        commit(&mut log, &budget, 0..1);
+        assert_eq!(log.flushed_until_ms(5), 0);
+
+        log.rotate(10);
+        commit(&mut log, &budget, 1..2);
+        log.rotate(20);
+        assert_eq!(log.flushed_until_ms(30), 0);
+        // A newer table does not count while an older one is left.
+        log.remove(1);
+        assert_eq!(log.flushed_until_ms(30), 0);
+        log.remove(0);
+        assert_eq!(log.flushed_until_ms(30), 30);
+
+        // The active table started when the one before it was sealed, not at its first commit.
+        commit(&mut log, &budget, 2..3);
+        assert_eq!(log.flushed_until_ms(30), 20);
+    }
+
+    #[test]
     fn old_samples_are_gone_after_appenders_tables_and_snapshots() {
         let budget = Arc::new(Budget::new(100 * SEGMENT_BYTES, None));
         let mut log = Log::new(SEGMENT_LEN, 0);

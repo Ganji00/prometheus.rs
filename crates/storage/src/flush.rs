@@ -18,29 +18,37 @@ use std::vec;
 
 use prometheus_schema::BuiltBatch;
 
+use crate::Result;
 use crate::log::Table;
-use crate::{MemTable, Result};
+use crate::mem_table::Inner;
 
-/// A sealed table that is ready to be flushed, from [`MemTable::next_flush`].
+/// A sealed table that is ready to be flushed, from [`MemTable::next_flush`](crate::MemTable::next_flush).
 ///
 /// Its samples stay visible to snapshots until [`finish`](Self::finish). Dropping it without finishing
 /// puts the table back in line, so a failed write is retried by a later call to
-/// [`MemTable::next_flush`].
+/// [`MemTable::next_flush`](crate::MemTable::next_flush).
+///
+/// It owns what it needs, so it can be moved to another thread, for example to build the batch there.
 #[derive(Debug)]
 #[must_use = "a table is flushed again unless it is finished"]
-pub struct SealedTable<'t> {
-    owner: &'t MemTable,
-    table: Arc<Table>,
+pub struct SealedTable {
+    owner: Arc<Inner>,
+    /// `None` once finished.
+    table: Option<Arc<Table>>,
     sealed_ms: u64,
 }
 
-impl<'t> SealedTable<'t> {
-    pub(crate) fn new(owner: &'t MemTable, table: Arc<Table>, sealed_ms: u64) -> Self {
+impl SealedTable {
+    pub(crate) fn new(owner: Arc<Inner>, table: Arc<Table>, sealed_ms: u64) -> Self {
         Self {
             owner,
-            table,
+            table: Some(table),
             sealed_ms,
         }
+    }
+
+    fn table(&self) -> &Table {
+        self.table.as_ref().expect("only `finish` takes the table")
     }
 
     /// Returns a number that increases with every sealed table.
@@ -48,9 +56,111 @@ impl<'t> SealedTable<'t> {
     /// When two tables have a sample for the same series and timestamp, the one in the table with the
     /// higher id was committed later.
     ///
-    /// Only compare ids from the same [`MemTable`], or from the same tenant of a
+    /// Only compare ids from the same [`MemTable`](crate::MemTable), or from the same tenant of a
     /// [`Tenants`](crate::Tenants) collection, where they keep increasing even if the tenant is removed
     /// and created again. Ids start over with a new `MemTable` or `Tenants`, so also after a restart.
+    pub fn id(&self) -> u64 {
+        self.table().id()
+    }
+
+    /// Returns the number of samples, counting duplicates.
+    pub fn sample_count(&self) -> usize {
+        self.table().len()
+    }
+
+    /// Builds the batch to write to storage.
+    ///
+    /// Waits for other builds of the same [`MemTable`](crate::MemTable), and for those of all other tenants if it belongs
+    /// to a [`Tenants`](crate::Tenants) collection. Does not block writers.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the labels do not fit in one batch, which can hold 2 GiB of those that are not shredded.
+    /// Trying again does not help then, and [`MemTable::next_flush`](crate::MemTable::next_flush) keeps
+    /// returning this table first once it is dropped. Call [`finish`](Self::finish) to give up its samples. A lower
+    /// [`Limits::max_table_samples`](crate::Limits::max_table_samples) avoids this, because it also
+    /// limits the number of series per table.
+    pub fn build(&self) -> Result<BuiltBatch> {
+        self.owner.build(self.table())
+    }
+
+    /// Removes the samples from memory, then evicts idle series.
+    ///
+    /// Call this once the batch is stored and readers can find it there.
+    pub fn finish(mut self) {
+        if let Some(table) = self.table.take() {
+            self.owner.finish_flush(table, self.sealed_ms);
+        }
+    }
+}
+
+impl Drop for SealedTable {
+    fn drop(&mut self) {
+        if let Some(table) = &self.table {
+            self.owner.log().unclaim(table.id());
+        }
+    }
+}
+
+/// All samples that were committed when [`MemTable::snapshot`](crate::MemTable::snapshot) was called.
+///
+/// Iterating returns one [`SnapshotTable`] per table, oldest first. Build and drop them one after the
+/// other, so that only one batch has to be in memory at a time. A series can appear in several batches.
+/// When they have samples with the same timestamp, the later batch wins.
+///
+/// The samples count towards [`Limits::max_sample_bytes`](crate::Limits::max_sample_bytes) until their
+/// [`SnapshotTable`] or the snapshot is dropped, even if they are flushed in the meantime.
+///
+/// Neither the snapshot nor its tables borrow the [`MemTable`](crate::MemTable), so they can be moved to
+/// other threads or into streams.
+#[derive(Debug)]
+pub struct Snapshot {
+    tables: vec::IntoIter<Arc<Table>>,
+    registration: Arc<Registration>,
+}
+
+impl Snapshot {
+    pub(crate) fn new(owner: Arc<Inner>, tables: Vec<Arc<Table>>) -> Self {
+        let oldest = tables.first().map(|table| table.id());
+        Self {
+            tables: tables.into_iter(),
+            registration: Arc::new(Registration { owner, oldest }),
+        }
+    }
+}
+
+impl Iterator for Snapshot {
+    type Item = SnapshotTable;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(SnapshotTable {
+            table: self.tables.next()?,
+            registration: Arc::clone(&self.registration),
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.tables.size_hint()
+    }
+}
+
+impl ExactSizeIterator for Snapshot {}
+
+/// One table of a [`Snapshot`].
+///
+/// Nothing is built until [`build`](Self::build), so tables that are not needed cost nothing.
+#[derive(Debug)]
+pub struct SnapshotTable {
+    table: Arc<Table>,
+    registration: Arc<Registration>,
+}
+
+impl SnapshotTable {
+    /// Returns the id that [`SealedTable::id`] returns for the same table.
+    ///
+    /// A table that was not sealed yet has the id it will be sealed with, and may get more samples until
+    /// then. So if storage already has a batch with this id, that batch has all samples of this table,
+    /// and there is no need to build it.
     pub fn id(&self) -> u64 {
         self.table.id()
     }
@@ -60,81 +170,23 @@ impl<'t> SealedTable<'t> {
         self.table.len()
     }
 
-    /// Builds the batch to write to storage.
+    /// Builds the batch with the samples of this table.
     ///
-    /// Waits for other builds of the same [`MemTable`], and for those of all other tenants if it belongs
-    /// to a [`Tenants`](crate::Tenants) collection. Does not block writers.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the labels do not fit in one batch, which can hold 2 GiB of those that are not shredded.
-    /// Trying again does not help then, and [`MemTable::next_flush`] keeps returning this table first
-    /// once it is dropped. Call [`finish`](Self::finish) to give up its samples. A lower
-    /// [`Limits::max_table_samples`](crate::Limits::max_table_samples) avoids this, because it also
-    /// limits the number of series per table.
+    /// Waits for other builds and fails like [`SealedTable::build`].
     pub fn build(&self) -> Result<BuiltBatch> {
-        self.owner.build(&self.table)
-    }
-
-    /// Removes the samples from memory, then evicts idle series.
-    ///
-    /// Call this once the batch is stored and readers can find it there.
-    pub fn finish(self) {
-        self.owner.finish_flush(&self.table, self.sealed_ms);
+        self.registration.owner.build(&self.table)
     }
 }
 
-impl Drop for SealedTable<'_> {
-    fn drop(&mut self) {
-        self.owner.log().unclaim(self.table.id());
-    }
-}
-
-/// All samples that were committed when [`MemTable::snapshot`] was called.
-///
-/// Iterating builds one batch per table, oldest first, so that only one has to be in memory at a time.
-/// A series can appear in several batches. When they have samples with the same timestamp, the later
-/// batch wins.
-///
-/// Building waits for other builds like [`SealedTable::build`], including those of all other tenants in
-/// a [`Tenants`](crate::Tenants) collection.
-///
-/// The samples count towards [`Limits::max_sample_bytes`](crate::Limits::max_sample_bytes) until their
-/// batch is built or the snapshot is dropped, even if they are flushed in the meantime.
+/// Keeps the series of a snapshot from being freed while it or any of its tables exists.
 #[derive(Debug)]
-pub struct Snapshot<'t> {
-    owner: &'t MemTable,
+struct Registration {
+    owner: Arc<Inner>,
     /// Id of the first table, `None` if there were no samples.
     oldest: Option<u64>,
-    tables: vec::IntoIter<Arc<Table>>,
 }
 
-impl<'t> Snapshot<'t> {
-    pub(crate) fn new(owner: &'t MemTable, tables: Vec<Arc<Table>>) -> Self {
-        Self {
-            owner,
-            oldest: tables.first().map(|table| table.id()),
-            tables: tables.into_iter(),
-        }
-    }
-}
-
-impl Iterator for Snapshot<'_> {
-    type Item = Result<BuiltBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let table = self.tables.next()?;
-        Some(self.owner.build(&table))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.tables.size_hint()
-    }
-}
-
-impl ExactSizeIterator for Snapshot<'_> {}
-
-impl Drop for Snapshot<'_> {
+impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(oldest) = self.oldest {
             self.owner.log().finish_snapshot(oldest);
