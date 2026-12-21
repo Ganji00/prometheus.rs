@@ -16,6 +16,7 @@
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::COL_NAME;
+use crate::pending_labels::sort_keep_last;
 
 /// Separator byte matching Prometheus `labels.Hash` (`0xff` never appears in valid UTF-8).
 const LABEL_SEP: u8 = 0xff;
@@ -31,41 +32,67 @@ pub fn compute_series_id<'a, I>(name: &str, labels: I) -> u64
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let mut pairs: Vec<(&str, &str)> = Vec::new();
-    if !name.is_empty() {
-        pairs.push((COL_NAME, name));
-    }
-    for (k, v) in labels {
-        if k.is_empty() || k == COL_NAME {
-            // Empty keys are invalid; `__name__` is supplied explicitly via `name`.
-            continue;
-        }
-        pairs.push((k, v));
-    }
-    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    // Empty keys are invalid; `__name__` is supplied explicitly via `name`.
+    let mut pairs: Vec<(&str, &str)> = labels
+        .into_iter()
+        .filter(|(k, _)| !k.is_empty() && *k != COL_NAME)
+        .collect();
+    // Drop empty values only after deduplication, because they clear earlier values of the key.
+    sort_keep_last(&mut pairs, 0, |(k, _)| k);
+    hash_sorted_labels(name, pairs.into_iter().filter(|(_, v)| !v.is_empty()))
+}
 
+/// Hashes `name` and `labels` like [`compute_series_id`] without allocating.
+///
+/// `labels` must be sorted by unique key and contain no empty keys, empty values, or `__name__`.
+pub(crate) fn hash_sorted_labels<'a>(
+    name: &str,
+    labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> u64 {
     let mut hasher = Xxh3::new();
-    let sep = [LABEL_SEP];
-    for i in 0..pairs.len() {
-        // If duplicate keys were supplied, skip earlier occurrences so last write wins.
-        if i + 1 < pairs.len() && pairs[i].0 == pairs[i + 1].0 {
-            continue;
-        }
-        let (k, v) = pairs[i];
-        if v.is_empty() {
-            continue;
-        }
+    let mut update = |k: &str, v: &str| {
         hasher.update(k.as_bytes());
-        hasher.update(&sep);
+        hasher.update(&[LABEL_SEP]);
         hasher.update(v.as_bytes());
-        hasher.update(&sep);
+        hasher.update(&[LABEL_SEP]);
+    };
+    // `__name__` is hashed at its sorted position, after keys such as `Zone`.
+    let mut name = Some(name).filter(|name| !name.is_empty());
+    for (k, v) in labels {
+        if k > COL_NAME
+            && let Some(name) = name.take()
+        {
+            update(COL_NAME, name);
+        }
+        update(k, v);
+    }
+    if let Some(name) = name {
+        update(COL_NAME, name);
     }
     hasher.digest()
 }
 
 #[cfg(test)]
 mod tests {
+    use xxhash_rust::xxh3::xxh3_64;
+
     use super::*;
+
+    #[test]
+    fn hashes_name_at_its_sorted_position() {
+        assert_eq!(
+            compute_series_id("m", [("job", "api"), ("Zone", "a")]),
+            xxh3_64(b"Zone\xffa\xff__name__\xffm\xffjob\xffapi\xff")
+        );
+        assert_eq!(
+            compute_series_id("m", [("Zone", "a")]),
+            xxh3_64(b"Zone\xffa\xff__name__\xffm\xff")
+        );
+        assert_eq!(
+            compute_series_id("", [("job", "api")]),
+            xxh3_64(b"job\xffapi\xff")
+        );
+    }
 
     #[test]
     fn order_independent_and_drops_empty_labels() {

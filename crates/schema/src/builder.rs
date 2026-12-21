@@ -13,21 +13,23 @@
 
 //! Canonical `chunk_hot_variant_v1` `RecordBatch` builder with sort-order enforcement.
 
-use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::builder::{
-    ArrayBuilder, Float64Builder, NullBuilder, StringViewBuilder, TimestampMillisecondBuilder,
-    UInt64Builder,
+use arrow_array::builder::StringViewBuilder;
+use arrow_array::{
+    ArrayRef, Float64Array, ListArray, NullArray, RecordBatch, StructArray,
+    TimestampMillisecondArray, UInt64Array,
 };
-use arrow_array::{ArrayRef, ListArray, RecordBatch, StructArray};
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 
-use crate::labels::{RowLabels, build_labels_column};
+use crate::labels::build_labels_column;
+use crate::pending_labels::{LabelSet, PendingLabels, sort_keep_last};
 use crate::schema::sample_item_field;
+use crate::series_id::hash_sorted_labels;
 use crate::{
-    COL_LABELS, COL_NAME, ColumnBounds, Error, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, Result,
-    SCHEMA_VERSION, SchemaConfig, compute_series_id, hot_variant_schema, sample_struct_fields,
+    COL_LABELS, ColumnBounds, Error, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, Result, SCHEMA_VERSION,
+    SchemaConfig, hot_variant_schema, sample_struct_fields,
 };
 
 /// A single `(timestamp_ms, value)` float64 sample.
@@ -59,17 +61,20 @@ pub struct BuiltBatch {
     pub meta: FileMeta,
 }
 
+/// A pushed series. Its name and labels are in [`PendingLabels`] under the same index.
+#[derive(Debug)]
+struct PendingSeries {
+    series_id: u64,
+    /// Samples of all chunks, sorted by unique timestamp.
+    samples: Vec<Sample>,
+}
+
+/// One output row: a range of a pending series' samples.
 #[derive(Debug)]
 struct PendingChunk {
-    name: String,
-    series_id: u64,
-    /// Values aligned with `config.hot_labels()` (empty string when absent).
-    hot_values: Vec<String>,
-    /// All non-empty labels (excluding `__name__`), sorted by key.
-    all_labels: Vec<(String, String)>,
+    series: usize,
+    samples: Range<usize>,
     min_ts: i64,
-    max_ts: i64,
-    samples: Vec<Sample>,
 }
 
 /// Accumulates time-series chunks, enforces canonical sort order, and builds a `chunk_hot_variant_v1`
@@ -77,6 +82,8 @@ struct PendingChunk {
 #[derive(Debug)]
 pub struct ChunkBatchBuilder {
     config: SchemaConfig,
+    labels: PendingLabels,
+    series: Vec<PendingSeries>,
     chunks: Vec<PendingChunk>,
 }
 
@@ -85,6 +92,8 @@ impl ChunkBatchBuilder {
     pub fn new(config: SchemaConfig) -> Self {
         Self {
             config,
+            labels: PendingLabels::default(),
+            series: Vec::new(),
             chunks: Vec::new(),
         }
     }
@@ -112,82 +121,29 @@ impl ChunkBatchBuilder {
             ));
         }
 
-        let mut raw_samples: Vec<Sample> = samples.into_iter().collect();
-        if raw_samples.is_empty() {
+        let mut samples: Vec<Sample> = samples.into_iter().collect();
+        if samples.is_empty() {
             return Err(Error::InvalidData(format!(
                 "series `{name}` must contain at least one sample"
             )));
         }
+        sort_keep_last(&mut samples, 0, |s| s.timestamp_ms);
+        // The builder keeps this allocation until the series is built.
+        samples.shrink_to_fit();
 
-        // Sort samples chronologically and deduplicate identical timestamps (last write wins).
-        if !raw_samples
-            .windows(2)
-            .all(|w| w[0].timestamp_ms < w[1].timestamp_ms)
-        {
-            raw_samples.sort_by_key(|s| s.timestamp_ms);
-            let mut write = 0usize;
-            for read in 0..raw_samples.len() {
-                if write > 0
-                    && raw_samples[write - 1].timestamp_ms == raw_samples[read].timestamp_ms
-                {
-                    raw_samples[write - 1] = raw_samples[read];
-                } else {
-                    raw_samples[write] = raw_samples[read];
-                    write += 1;
-                }
-            }
-            raw_samples.truncate(write);
-        }
+        let series = self.labels.push(name, labels, self.config.hot_labels());
+        let series_id = hash_sorted_labels(name, self.labels.labels(series).iter());
 
-        let mut canonical_labels: BTreeMap<String, String> = BTreeMap::new();
-        for (k, v) in labels {
-            if k.is_empty() || k == COL_NAME {
-                continue;
-            }
-            if v.is_empty() {
-                canonical_labels.remove(k);
-            } else {
-                canonical_labels.insert(k.to_owned(), v.to_owned());
-            }
-        }
-
-        let series_id = compute_series_id(
-            name,
-            canonical_labels
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        );
-
-        let hot_values: Vec<String> = self
-            .config
-            .hot_labels()
-            .iter()
-            .map(|k| canonical_labels.get(k).cloned().unwrap_or_default())
-            .collect();
-        let all_labels: Vec<(String, String)> = canonical_labels.into_iter().collect();
-
-        let chunk_cap = self
-            .config
-            .max_samples_per_chunk()
-            .unwrap_or(raw_samples.len());
-        let total = raw_samples.len();
-        let mut offset = 0usize;
-        while offset < total {
-            let end = (offset + chunk_cap).min(total);
-            let slice = raw_samples[offset..end].to_vec();
-            let min_ts = slice[0].timestamp_ms;
-            let max_ts = slice[slice.len() - 1].timestamp_ms;
+        let total = samples.len();
+        let chunk_cap = self.config.max_samples_per_chunk().unwrap_or(total);
+        for start in (0..total).step_by(chunk_cap) {
             self.chunks.push(PendingChunk {
-                name: name.to_owned(),
-                series_id,
-                hot_values: hot_values.clone(),
-                all_labels: all_labels.clone(),
-                min_ts,
-                max_ts,
-                samples: slice,
+                series,
+                samples: start..total.min(start.saturating_add(chunk_cap)),
+                min_ts: samples[start].timestamp_ms,
             });
-            offset = end;
         }
+        self.series.push(PendingSeries { series_id, samples });
         Ok(())
     }
 
@@ -196,130 +152,137 @@ impl ChunkBatchBuilder {
     /// Enforces sort order `(__name__ ASC, [hot_labels ASC], series_id ASC, min_ts ASC)`.
     pub fn finish(mut self) -> Result<BuiltBatch> {
         // Canonical sort order for optimal Vortex RLE/Dict compression and contiguous series scans.
+        let (labels, series) = (&self.labels, &self.series);
         self.chunks.sort_by(|a, b| {
-            a.name
-                .cmp(&b.name)
-                .then_with(|| a.hot_values.cmp(&b.hot_values))
-                .then_with(|| a.series_id.cmp(&b.series_id))
+            if a.series == b.series {
+                return a.min_ts.cmp(&b.min_ts);
+            }
+            let hot_values = |chunk: &PendingChunk| labels.labels(chunk.series).hot_values();
+            labels
+                .name(a.series)
+                .cmp(labels.name(b.series))
+                .then_with(|| hot_values(a).cmp(hot_values(b)))
+                .then_with(|| series[a.series].series_id.cmp(&series[b.series].series_id))
                 .then_with(|| a.min_ts.cmp(&b.min_ts))
         });
 
+        let meta = self.file_meta();
         let num_rows = self.chunks.len();
-        let total_samples: usize = self.chunks.iter().map(|c| c.samples.len()).sum();
-
-        let mut name_b = StringViewBuilder::with_capacity(num_rows);
-        let mut sid_b = UInt64Builder::with_capacity(num_rows);
-        let mut min_ts_b = TimestampMillisecondBuilder::with_capacity(num_rows);
-        let mut max_ts_b = TimestampMillisecondBuilder::with_capacity(num_rows);
-        let mut sample_ts_b = TimestampMillisecondBuilder::with_capacity(total_samples);
-        let mut sample_val_b = Float64Builder::with_capacity(total_samples);
-        let mut offsets = Vec::with_capacity(num_rows + 1);
-        offsets.push(0i32);
-        let mut hist_b = NullBuilder::new();
-        hist_b.append_nulls(num_rows);
-
-        let mut file_min_ts = i64::MAX;
-        let mut file_max_ts = i64::MIN;
-        let mut metric_names: Vec<String> = Vec::new();
-        // Aligned with `config.hot_labels()`; `None` when no row has the label.
-        let mut hot_bounds: Vec<Option<ColumnBounds>> = vec![None; self.config.hot_labels().len()];
-
-        for chunk in &self.chunks {
-            name_b.append_value(&chunk.name);
-            sid_b.append_value(chunk.series_id);
-            min_ts_b.append_value(chunk.min_ts);
-            max_ts_b.append_value(chunk.max_ts);
-
-            file_min_ts = file_min_ts.min(chunk.min_ts);
-            file_max_ts = file_max_ts.max(chunk.max_ts);
-            // Chunks are sorted by name, so equal names are adjacent.
-            if metric_names.last() != Some(&chunk.name) {
-                metric_names.push(chunk.name.clone());
-            }
-
-            for (bounds, hot_val) in hot_bounds.iter_mut().zip(&chunk.hot_values) {
-                if hot_val.is_empty() {
-                    continue;
-                }
-                match bounds {
-                    Some(b) => b.observe(hot_val),
-                    None => *bounds = Some(ColumnBounds::single(hot_val)),
-                }
-            }
-
-            for s in &chunk.samples {
-                sample_ts_b.append_value(s.timestamp_ms);
-                sample_val_b.append_value(s.value);
-            }
-            let next_offset = i32::try_from(sample_ts_b.len()).map_err(|_| {
-                Error::InvalidData("total samples in a single batch exceed i32::MAX".to_owned())
-            })?;
-            offsets.push(next_offset);
+        let num_samples: usize = self.chunks.iter().map(|c| c.samples.len()).sum();
+        if i32::try_from(num_samples).is_err() {
+            return Err(Error::InvalidData(
+                "total samples in a single batch exceed i32::MAX".to_owned(),
+            ));
         }
 
-        let schema = hot_variant_schema(&self.config);
-        let row_labels: Vec<RowLabels<'_>> = self
-            .chunks
-            .iter()
-            .map(|chunk| RowLabels {
-                hot_values: &chunk.hot_values,
-                all_labels: &chunk.all_labels,
-            })
-            .collect();
-        let labels_col = build_labels_column(
-            schema.field_with_name(COL_LABELS)?,
-            self.config.hot_labels(),
-            &row_labels,
-        )?;
+        let mut names = StringViewBuilder::with_capacity(num_rows);
+        let mut series_ids = Vec::with_capacity(num_rows);
+        let mut min_ts = Vec::with_capacity(num_rows);
+        let mut max_ts = Vec::with_capacity(num_rows);
+        let mut labels: Vec<LabelSet<'_>> = Vec::with_capacity(num_rows);
+        let mut sample_ts: Vec<i64> = Vec::with_capacity(num_samples);
+        let mut sample_values: Vec<f64> = Vec::with_capacity(num_samples);
+        let mut offsets = Vec::with_capacity(num_rows + 1);
+        offsets.push(0i32);
 
-        let sample_struct = StructArray::try_new(
+        for chunk in &self.chunks {
+            let series = &self.series[chunk.series];
+            let samples = &series.samples[chunk.samples.clone()];
+            names.append_value(self.labels.name(chunk.series));
+            series_ids.push(series.series_id);
+            min_ts.push(chunk.min_ts);
+            max_ts.push(samples[samples.len() - 1].timestamp_ms);
+            labels.push(self.labels.labels(chunk.series));
+            sample_ts.extend(samples.iter().map(|s| s.timestamp_ms));
+            sample_values.extend(samples.iter().map(|s| s.value));
+            // Cannot truncate: `num_samples` fits in an i32.
+            offsets.push(sample_ts.len() as i32);
+        }
+        // The samples are copied, so free them before building the labels.
+        drop(self.series);
+
+        let schema = hot_variant_schema(&self.config);
+        let labels = build_labels_column(schema.field_with_name(COL_LABELS)?, &labels)?;
+        let samples = StructArray::try_new(
             sample_struct_fields(),
             vec![
-                Arc::new(sample_ts_b.finish()) as ArrayRef,
-                Arc::new(sample_val_b.finish()) as ArrayRef,
+                Arc::new(TimestampMillisecondArray::from(sample_ts)) as ArrayRef,
+                Arc::new(Float64Array::from(sample_values)) as ArrayRef,
             ],
             None,
         )?;
-        let samples_col = ListArray::try_new(
+        let samples = ListArray::try_new(
             Arc::new(sample_item_field()),
             OffsetBuffer::new(ScalarBuffer::from(offsets)),
-            Arc::new(sample_struct),
+            Arc::new(samples),
             None,
         )?;
-
         let batch = RecordBatch::try_new(
             schema,
             vec![
-                Arc::new(name_b.finish()),
-                Arc::new(sid_b.finish()),
-                Arc::new(min_ts_b.finish()),
-                Arc::new(max_ts_b.finish()),
-                labels_col,
-                Arc::new(samples_col),
-                Arc::new(hist_b.finish()),
+                Arc::new(names.finish()),
+                Arc::new(UInt64Array::from(series_ids)),
+                Arc::new(TimestampMillisecondArray::from(min_ts)),
+                Arc::new(TimestampMillisecondArray::from(max_ts)),
+                labels,
+                Arc::new(samples),
+                Arc::new(NullArray::new(num_rows)),
             ],
         )?;
+        Ok(BuiltBatch { batch, meta })
+    }
 
-        let meta = FileMeta {
-            min_ts: if num_rows == 0 { 0 } else { file_min_ts },
-            max_ts: if num_rows == 0 { 0 } else { file_max_ts },
-            row_count: num_rows as u64,
-            sample_count: total_samples as u64,
+    /// Summarizes all chunks, which must already be sorted.
+    fn file_meta(&self) -> FileMeta {
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+        let mut sample_count = 0;
+        for series in &self.series {
+            // `push_series` rejects series without samples.
+            min_ts = min_ts.min(series.samples[0].timestamp_ms);
+            max_ts = max_ts.max(series.samples[series.samples.len() - 1].timestamp_ms);
+            sample_count += series.samples.len() as u64;
+        }
+
+        let hot_labels = self.config.hot_labels();
+        let mut metric_names: Vec<String> = Vec::new();
+        // Aligned with `hot_labels`; `None` when no row has the label.
+        let mut hot_bounds: Vec<Option<ColumnBounds>> = vec![None; hot_labels.len()];
+        for chunk in &self.chunks {
+            // Chunks are sorted by name, so equal names are adjacent.
+            let name = self.labels.name(chunk.series);
+            if metric_names.last().is_none_or(|last| last != name) {
+                metric_names.push(name.to_owned());
+            }
+        }
+        for series in 0..self.series.len() {
+            let hot_values = self.labels.labels(series).hot_values();
+            for (bounds, value) in hot_bounds.iter_mut().zip(hot_values) {
+                match (bounds, value) {
+                    (_, None) => {}
+                    (Some(bounds), Some(value)) => bounds.observe(value),
+                    (bounds @ None, Some(value)) => *bounds = Some(ColumnBounds::single(value)),
+                }
+            }
+        }
+
+        let is_empty = self.series.is_empty();
+        FileMeta {
+            min_ts: if is_empty { 0 } else { min_ts },
+            max_ts: if is_empty { 0 } else { max_ts },
+            row_count: self.chunks.len() as u64,
+            sample_count,
             size_bytes: 0,
             metric_names,
-            hot_label_bounds: self
-                .config
-                .hot_labels()
+            hot_label_bounds: hot_labels
                 .iter()
                 .zip(hot_bounds)
                 .filter_map(|(label, bounds)| Some((label.clone(), bounds?)))
                 .collect(),
             schema_version: SCHEMA_VERSION.to_owned(),
             layout: LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
-            hot_labels: self.config.hot_labels().to_vec(),
-        };
-
-        Ok(BuiltBatch { batch, meta })
+            hot_labels: hot_labels.to_vec(),
+        }
     }
 }
 
@@ -331,7 +294,7 @@ mod tests {
     use parquet_variant_compute::{VariantArray, unshred_variant};
 
     use super::*;
-    use crate::{STALE_NAN, is_stale_nan, validate_schema};
+    use crate::{STALE_NAN, compute_series_id, is_stale_nan, validate_schema};
 
     /// Decodes the `labels` column of every row into `(name, value)` pairs.
     fn decode_labels(batch: &RecordBatch) -> Vec<Vec<(String, String)>> {
@@ -567,6 +530,87 @@ mod tests {
                     ("namespace", "ns1"),
                 ]),
             ]
+        );
+    }
+
+    #[test]
+    fn interleaves_chunks_of_a_series_pushed_twice() {
+        let cfg = SchemaConfig::default()
+            .with_max_samples_per_chunk(Some(3))
+            .unwrap();
+        let mut b = ChunkBatchBuilder::new(cfg);
+        let samples = |timestamps: &[i64]| -> Vec<Sample> {
+            let sample = |&ts: &i64| Sample::new(ts, ts as f64);
+            timestamps.iter().map(sample).collect()
+        };
+        let up = [("job", "api"), ("handler", "/")];
+        b.push_series("up", up, samples(&[1, 2, 3, 7, 8, 9]))
+            .unwrap();
+        b.push_series("other", [("pod", "p-1")], samples(&[5]))
+            .unwrap();
+        b.push_series("up", up, samples(&[4, 5, 6, 10])).unwrap();
+
+        let built = b.finish().unwrap();
+        let samples = built.batch.column(5).as_list::<i32>();
+        let values = samples.values().as_struct().column(1);
+        assert_eq!(
+            values.as_primitive::<Float64Type>().values(),
+            &[5.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        );
+    }
+
+    #[test]
+    fn series_id_column_matches_compute_series_id() {
+        // `Zone` sorts before `__name__`; `job` is overwritten and `handler` is cleared.
+        let messy = [
+            ("job", "old"),
+            ("handler", "/"),
+            ("Zone", "a"),
+            ("job", "new"),
+            ("handler", ""),
+            ("empty", ""),
+            ("__name__", "ignored"),
+        ];
+        let mut b = ChunkBatchBuilder::new(SchemaConfig::default());
+        for (name, labels) in [
+            ("up", &messy[..]),
+            ("down", &[("pod", "p-1")]),
+            ("bare", &[]),
+        ] {
+            b.push_series(name, labels.iter().copied(), [Sample::new(1000, 1.0)])
+                .unwrap();
+        }
+
+        let built = b.finish().unwrap();
+        let series_ids = built.batch.column(1).as_primitive::<UInt64Type>();
+        // Rows are sorted by name.
+        assert_eq!(
+            series_ids.values(),
+            &[
+                compute_series_id("bare", []),
+                compute_series_id("down", [("pod", "p-1")]),
+                compute_series_id("up", messy),
+            ]
+        );
+        assert_eq!(
+            series_ids.value(2),
+            compute_series_id("up", [("Zone", "a"), ("job", "new")])
+        );
+    }
+
+    #[test]
+    fn rejects_more_samples_than_arrow_offsets_can_address() {
+        let mut b = ChunkBatchBuilder::new(SchemaConfig::default());
+        for name in ["a", "b"] {
+            b.push_series(name, [], [Sample::new(1000, 1.0)]).unwrap();
+        }
+        // Fake the range, because that many real samples would need 32 GiB. With the other chunk
+        // the total is one too many. `finish` must fail before it reads the samples.
+        b.chunks[0].samples = 0..i32::MAX as usize;
+        let err = b.finish().unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidData(msg) if msg.contains("i32::MAX")),
+            "{err}"
         );
     }
 }

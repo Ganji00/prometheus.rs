@@ -22,6 +22,7 @@ mod builder;
 mod config;
 mod labels;
 mod meta;
+mod pending_labels;
 mod schema;
 mod series_id;
 mod stale;
