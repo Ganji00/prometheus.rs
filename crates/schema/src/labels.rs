@@ -28,7 +28,7 @@ use parquet_variant::{
     WritableMetadataBuilder,
 };
 
-use crate::label_store::LabelSet;
+use crate::pending_labels::LabelSet;
 use crate::{Error, Result};
 
 /// Builds the array for `field`, which must come from `labels_variant_field` with the hot labels the
@@ -239,7 +239,7 @@ mod tests {
     use parquet_variant_compute::{VariantArrayBuilder, shred_variant};
 
     use super::*;
-    use crate::label_store::LabelStore;
+    use crate::pending_labels::PendingLabels;
     use crate::schema::labels_variant_field;
 
     type Labels = Vec<(String, String)>;
@@ -252,12 +252,12 @@ mod tests {
     }
 
     fn build(hot_labels: &[String], label_sets: &[Labels]) -> ArrayRef {
-        let mut store = LabelStore::default();
+        let mut pending = PendingLabels::default();
         for set in label_sets {
             let labels = set.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-            store.push("m", labels, hot_labels);
+            pending.push("m", labels, hot_labels);
         }
-        let rows: Vec<LabelSet<'_>> = (0..label_sets.len()).map(|i| store.labels(i)).collect();
+        let rows: Vec<LabelSet<'_>> = (0..label_sets.len()).map(|i| pending.labels(i)).collect();
         build_labels_column(&labels_variant_field(hot_labels), &rows).unwrap()
     }
 
@@ -307,30 +307,6 @@ mod tests {
                 let actual = build(&hot, sets);
                 assert_eq!(actual.as_struct(), &encode_then_shred(&hot, sets));
             }
-        }
-    }
-
-    #[test]
-    fn max_encoded_len_covers_metadata_and_values() {
-        // Cover short and long strings and 1, 2 and 3 byte offsets and field IDs.
-        let long = "v".repeat(70_000);
-        let many: Labels = (0..70_000)
-            .map(|i| (format!("l{i:05}"), "x".into()))
-            .collect();
-        for set in [
-            labels(&[]),
-            labels(&[("a", "b")]),
-            labels(&[("a", &long)]),
-            many,
-        ] {
-            let mut store = LabelStore::default();
-            store.push("m", set.iter().map(|(k, v)| (k.as_str(), v.as_str())), &[]);
-            let rows = [store.labels(0)];
-            let metadata = MetadataColumn::build(&rows).unwrap();
-            let values = build_residual_values(&metadata, &rows).unwrap();
-            let encoded = metadata.bytes.len() + values.value(0).len();
-            let bound = rows[0].max_encoded_len();
-            assert!(encoded <= bound, "{encoded} > {bound}");
         }
     }
 

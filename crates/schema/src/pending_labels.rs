@@ -11,13 +11,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Compact storage for the label sets of pending series.
+//! Names and labels of the series pushed to a builder but not yet written to Arrow.
+//!
+//! Rows can only be written once every series is known, because they are sorted first.
 
 use crate::COL_NAME;
 
 /// Metric names and label sets of pending series, with all text in one buffer.
 #[derive(Debug, Default)]
-pub(crate) struct LabelStore {
+pub(crate) struct PendingLabels {
     text: String,
     labels: Vec<LabelSpan>,
     /// Position of each hot label within its series' labels, `None` when absent.
@@ -25,7 +27,7 @@ pub(crate) struct LabelStore {
     series: Vec<SeriesSpan>,
 }
 
-/// One label in `LabelStore::text`: the key directly followed by the value.
+/// One label in `PendingLabels::text`: the key directly followed by the value.
 #[derive(Debug, Clone, Copy)]
 struct LabelSpan {
     start: usize,
@@ -43,7 +45,7 @@ impl LabelSpan {
     }
 }
 
-/// Where one series starts and ends in each `LabelStore` buffer.
+/// Where one series starts and ends in each `PendingLabels` buffer.
 #[derive(Debug)]
 struct SeriesSpan {
     name: (usize, usize),
@@ -51,7 +53,7 @@ struct SeriesSpan {
     hot: (usize, usize),
 }
 
-impl LabelStore {
+impl PendingLabels {
     /// Stores a series and returns its index.
     ///
     /// Labels are sorted by key. The last value of a repeated key wins, and labels whose final value
@@ -173,18 +175,6 @@ impl<'a> LabelSet<'a> {
             .map(move |(i, label)| (i, label.value(self.text)))
     }
 
-    /// Returns an upper bound on the Variant metadata and value bytes of this set.
-    ///
-    /// It counts hot labels and assumes that no other row shares the metadata, so it stays cheap.
-    pub(crate) fn max_encoded_len(self) -> usize {
-        // Metadata and object each have a header byte, a count and one offset more than labels.
-        const PER_SET: usize = 2 * (1 + 4 + 4);
-        // Offset of the name, then field ID, offset, header byte and length of the value.
-        const PER_LABEL: usize = 4 + (4 + 4 + 1 + 4);
-        let text: usize = self.labels.iter().map(|l| l.end - l.start).sum();
-        PER_SET + PER_LABEL * self.labels.len() + text
-    }
-
     /// Returns `true` if any hot labels are configured, whether or not this set has them.
     pub(crate) fn is_shredded(&self) -> bool {
         !self.hot.is_empty()
@@ -226,8 +216,8 @@ mod tests {
     #[test]
     fn canonicalizes_each_series_independently() {
         let hot = ["job".to_owned(), "pod".to_owned()];
-        let mut store = LabelStore::default();
-        let a = store.push(
+        let mut pending = PendingLabels::default();
+        let a = pending.push(
             "a",
             [
                 ("pod", "p-1"),
@@ -241,30 +231,33 @@ mod tests {
             ],
             &hot,
         );
-        let b = store.push("b", [("empty", ""), ("pod", "p-2")], &hot);
-        let c = store.push("c", [], &hot);
+        let b = pending.push("b", [("empty", ""), ("pod", "p-2")], &hot);
+        let c = pending.push("c", [], &hot);
 
         assert_eq!(
-            [store.name(a), store.name(b), store.name(c)],
+            [pending.name(a), pending.name(b), pending.name(c)],
             ["a", "b", "c"]
         );
         assert_eq!(
-            store.labels(a).iter().collect::<Vec<_>>(),
+            pending.labels(a).iter().collect::<Vec<_>>(),
             [("handler", "/"), ("job", "new"), ("pod", "p-1")]
         );
         assert_eq!(
-            store.labels(a).hot_values().collect::<Vec<_>>(),
+            pending.labels(a).hot_values().collect::<Vec<_>>(),
             [Some("new"), Some("p-1")]
         );
-        assert_eq!(store.labels(a).residual().collect::<Vec<_>>(), [(0, "/")]);
-        assert!(!store.labels(a).all_hot());
+        assert_eq!(pending.labels(a).residual().collect::<Vec<_>>(), [(0, "/")]);
+        assert!(!pending.labels(a).all_hot());
 
-        assert_eq!(store.labels(b).iter().collect::<Vec<_>>(), [("pod", "p-2")]);
         assert_eq!(
-            store.labels(b).hot_values().collect::<Vec<_>>(),
+            pending.labels(b).iter().collect::<Vec<_>>(),
+            [("pod", "p-2")]
+        );
+        assert_eq!(
+            pending.labels(b).hot_values().collect::<Vec<_>>(),
             [None, Some("p-2")]
         );
-        assert!(store.labels(b).all_hot());
-        assert_eq!(store.labels(c).iter().count(), 0);
+        assert!(pending.labels(b).all_hot());
+        assert_eq!(pending.labels(c).iter().count(), 0);
     }
 }

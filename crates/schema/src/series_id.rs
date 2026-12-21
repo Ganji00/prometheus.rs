@@ -16,7 +16,7 @@
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::COL_NAME;
-use crate::label_store::sort_keep_last;
+use crate::pending_labels::sort_keep_last;
 
 /// Separator byte matching Prometheus `labels.Hash` (`0xff` never appears in valid UTF-8).
 const LABEL_SEP: u8 = 0xff;
