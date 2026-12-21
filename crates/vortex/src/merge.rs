@@ -46,10 +46,9 @@ struct BatchView<'a> {
     series_ids: &'a [u64],
     min_ts: &'a [i64],
     labels_arr: &'a dyn Array,
-    /// Optional `typed_value` struct of shredded hot labels (absent when `hot_labels` is empty).
-    typed_struct: Option<&'a StructArray>,
-    /// Per-hot-label `(parent_struct, typed_value_str)` in schema sort-key order.
-    hot_cols: Vec<(&'a StructArray, &'a StringViewArray)>,
+    /// Per-hot-label `typed_value` string column in schema sort-key order (parent `typed_value`
+    /// and per-label field structs are validated non-null in [`BatchView::try_new`]).
+    hot_cols: Vec<&'a StringViewArray>,
     sample_offsets: &'a [i32],
     sample_ts: &'a [i64],
     sample_vals: &'a [f64],
@@ -139,8 +138,8 @@ impl<'a> BatchView<'a> {
         let labels_struct = labels_col
             .as_struct_opt()
             .ok_or_else(|| col_type_err(COL_LABELS, "Struct"))?;
-        let (typed_struct, hot_cols) = if hot_labels.is_empty() {
-            (None, Vec::new())
+        let hot_cols = if hot_labels.is_empty() {
+            Vec::new()
         } else {
             let typed = labels_struct
                 .column_by_name("typed_value")
@@ -151,6 +150,14 @@ impl<'a> BatchView<'a> {
                 })?
                 .as_struct_opt()
                 .ok_or_else(|| col_type_err("labels.typed_value", "Struct"))?;
+            // Fail closed on null `typed_value` rows so unshredded top-level Variant fallbacks
+            // cannot masquerade as rows with all hot labels absent, and so child fallback null
+            // counts below equal logical null counts.
+            if typed.null_count() > 0 {
+                return Err(Error::InvalidMerge(format!(
+                    "batch {batch_idx} `labels.typed_value` contains null rows"
+                )));
+            }
             let mut cols = Vec::with_capacity(hot_labels.len());
             for key in hot_labels {
                 let hot_struct = typed
@@ -166,6 +173,11 @@ impl<'a> BatchView<'a> {
                             "batch {batch_idx} hot label `{key}` must be a Struct"
                         ))
                     })?;
+                if hot_struct.null_count() > 0 {
+                    return Err(Error::InvalidMerge(format!(
+                        "batch {batch_idx} hot label `{key}` struct contains null rows"
+                    )));
+                }
                 // Fail closed if a shredded hot label carries a non-string Variant fallback value
                 // instead of `typed_value: Utf8View`, since canonical sort order compares strings.
                 if let Some(fallback) = hot_struct.column_by_name("value")
@@ -188,9 +200,9 @@ impl<'a> BatchView<'a> {
                             "batch {batch_idx} hot label `{key}` `typed_value` must be Utf8View"
                         ))
                     })?;
-                cols.push((hot_struct, sv));
+                cols.push(sv);
             }
-            (Some(typed), cols)
+            cols
         };
 
         let sample_struct = samples_list
@@ -227,7 +239,6 @@ impl<'a> BatchView<'a> {
             series_ids: series_ids_arr.values().as_ref(),
             min_ts: min_ts_arr.values().as_ref(),
             labels_arr: labels_col.as_ref(),
-            typed_struct,
             hot_cols,
             sample_offsets,
             sample_ts,
@@ -245,16 +256,8 @@ impl<'a> BatchView<'a> {
 
     #[inline]
     fn hot_value(&self, row: usize, hot_idx: usize) -> Option<&'a str> {
-        let typed = self.typed_struct?;
-        if typed.is_null(row) {
-            return None;
-        }
-        let (hot_struct, sv) = self.hot_cols[hot_idx];
-        if hot_struct.is_null(row) || sv.is_null(row) {
-            None
-        } else {
-            Some(sv.value(row))
-        }
+        let sv = self.hot_cols[hot_idx];
+        (!sv.is_null(row)).then(|| sv.value(row))
     }
 
     #[inline]
