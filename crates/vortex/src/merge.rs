@@ -15,7 +15,7 @@
 //! and `.vortex` files.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -28,9 +28,9 @@ use arrow_array::{
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use prometheus_schema::{
-    BuiltBatch, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID,
-    ColumnBounds, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_LAYOUT, META_SCHEMA_VERSION,
-    SCHEMA_VERSION, Sample, sample_struct_fields, validate_schema,
+    BuiltBatch, COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES,
+    COL_SERIES_ID, ColumnBounds, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_LAYOUT,
+    META_SCHEMA_VERSION, SCHEMA_VERSION, Sample, sample_struct_fields, validate_schema,
 };
 use vortex::buffer::ByteBuffer;
 use vortex::session::VortexSession;
@@ -291,8 +291,11 @@ impl Ord for HeapCursor<'_> {
 /// [`BuiltBatch`], coalescing overlapping chunks per series and deduplicating equal timestamps.
 ///
 /// Inputs must share the exact same validated `chunk_hot_variant_v1` schema (fields, hot labels,
-/// and metadata) and each batch must already be in canonical sort order
-/// `(__name__ ASC, [hot_labels ASC], series_id ASC, min_ts ASC)`.
+/// and metadata) containing only the required core columns and an optional nullable `histogram`
+/// column of type `Null` (duplicate field names and extra extension columns such as `tenant_id`
+/// are rejected with [`Error::InvalidMerge`]). Each batch must already be in canonical sort order
+/// `(__name__ ASC, [hot_labels ASC], series_id ASC, min_ts ASC)`. The merged output preserves the
+/// input schema's column order by matching fields by name.
 ///
 /// When two chunks for the same series contain identical timestamps, the sample from the later
 /// input batch (or later row within the same batch) wins, preserving exact IEEE-754 `STALE_NAN`
@@ -318,6 +321,7 @@ pub fn merge_overlapping_batches(
 
     let target_schema = batches[0].schema();
     let hot_labels = validate_schema(target_schema.as_ref())?;
+    validate_merge_schema_fields(target_schema.as_ref())?;
     for (idx, batch) in batches.iter().enumerate().skip(1) {
         validate_matching_schema(
             target_schema.as_ref(),
@@ -485,18 +489,37 @@ pub fn merge_overlapping_batches(
         None,
     )?;
 
-    let batch = RecordBatch::try_new(
-        Arc::clone(&target_schema),
-        vec![
-            names_col,
-            Arc::new(UInt64Array::from(out_series_ids)),
-            Arc::new(TimestampMillisecondArray::from(out_min_ts)),
-            Arc::new(TimestampMillisecondArray::from(out_max_ts)),
-            labels_col,
-            Arc::new(samples_col),
-            Arc::new(NullArray::new(num_rows)),
-        ],
-    )?;
+    let mut names_col = Some(names_col);
+    let mut series_ids_col: Option<ArrayRef> = Some(Arc::new(UInt64Array::from(out_series_ids)));
+    let mut min_ts_col: Option<ArrayRef> =
+        Some(Arc::new(TimestampMillisecondArray::from(out_min_ts)));
+    let mut max_ts_col: Option<ArrayRef> =
+        Some(Arc::new(TimestampMillisecondArray::from(out_max_ts)));
+    let mut labels_col = Some(labels_col);
+    let mut samples_col: Option<ArrayRef> = Some(Arc::new(samples_col));
+
+    let mut columns = Vec::with_capacity(target_schema.fields().len());
+    for field in target_schema.fields() {
+        let name = field.name().as_str();
+        let col = match name {
+            COL_NAME => names_col.take(),
+            COL_SERIES_ID => series_ids_col.take(),
+            COL_MIN_TS => min_ts_col.take(),
+            COL_MAX_TS => max_ts_col.take(),
+            COL_LABELS => labels_col.take(),
+            COL_SAMPLES => samples_col.take(),
+            COL_HISTOGRAM => Some(Arc::new(NullArray::new(num_rows)) as ArrayRef),
+            _ => {
+                return Err(Error::InvalidMerge(format!(
+                    "unsupported extension column `{name}` in merge schema"
+                )));
+            }
+        }
+        .ok_or_else(|| Error::InvalidMerge(format!("duplicate column `{name}` in merge schema")))?;
+        columns.push(col);
+    }
+
+    let batch = RecordBatch::try_new(Arc::clone(&target_schema), columns)?;
 
     let meta = build_file_meta(
         target_schema.as_ref(),
@@ -600,6 +623,38 @@ async fn load_and_merge_files<P: AsRef<Path>>(
     }
 
     merge_overlapping_batches(&all_batches, max_samples_per_chunk)
+}
+
+/// Rejects duplicate top-level field names, unsupported extra extension columns, and non-`Null`
+/// or non-nullable `histogram` columns so empty and non-empty merges share one strict contract.
+fn validate_merge_schema_fields(schema: &Schema) -> Result<()> {
+    let mut seen = HashSet::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let name = field.name().as_str();
+        if !seen.insert(name) {
+            return Err(Error::InvalidMerge(format!(
+                "duplicate column `{name}` in merge schema"
+            )));
+        }
+        match name {
+            COL_NAME | COL_SERIES_ID | COL_MIN_TS | COL_MAX_TS | COL_LABELS | COL_SAMPLES => {}
+            COL_HISTOGRAM => {
+                if *field.data_type() != DataType::Null || !field.is_nullable() {
+                    return Err(Error::InvalidMerge(format!(
+                        "column `{COL_HISTOGRAM}` must be nullable Null, got {:?} (nullable={})",
+                        field.data_type(),
+                        field.is_nullable()
+                    )));
+                }
+            }
+            _ => {
+                return Err(Error::InvalidMerge(format!(
+                    "unsupported extension column `{name}` in merge schema"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sorts `samples` by ascending `timestamp_ms`, keeping the last sample on duplicate timestamps.
