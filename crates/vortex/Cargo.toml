@@ -21,9 +21,14 @@ tokio = { workspace = true, features = ["fs", "rt"] }
 vortex = { workspace = true }
 
 [dev-dependencies]
+benchfmt = { workspace = true }
 parquet-variant = { workspace = true }
 parquet-variant-compute = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[bench]]
+name = "merge"
+harness = false
 
 [lints]
 workspace = true

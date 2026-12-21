@@ -3119,6 +3119,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-schema",
  "arrow-select",
+ "benchfmt",
  "parquet-variant",
  "parquet-variant-compute",
  "prometheus-schema",
