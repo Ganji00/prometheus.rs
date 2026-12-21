@@ -84,17 +84,20 @@ impl Rw2ResponseHeaders {
     }
 }
 
+/// Minimum valid Zstandard window size per RFC 8878 §3.1.1.1.2 (1 KiB).
+const MIN_ZSTD_WINDOW_BYTES: u64 = 1024;
+
 /// Configuration for [`Rw2Decoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rw2Config {
     /// Shared canonical schema and HA replica label settings.
-    pub ingest: IngestConfig,
+    ingest: IngestConfig,
     /// Maximum allowed compressed HTTP request body size in bytes.
-    pub max_compressed_bytes: usize,
+    max_compressed_bytes: usize,
     /// Maximum allowed decompressed protobuf payload size in bytes.
-    pub max_decoded_bytes: usize,
+    max_decoded_bytes: usize,
     /// Maximum allowed zstd decoder window size in bytes.
-    pub max_zstd_window_bytes: u64,
+    max_zstd_window_bytes: u64,
 }
 
 impl Default for Rw2Config {
@@ -109,6 +112,34 @@ impl Default for Rw2Config {
 }
 
 impl Rw2Config {
+    /// Returns the shared [`IngestConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn ingest(&self) -> &IngestConfig {
+        &self.ingest
+    }
+
+    /// Returns the maximum allowed compressed HTTP request body size in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn max_compressed_bytes(&self) -> usize {
+        self.max_compressed_bytes
+    }
+
+    /// Returns the maximum allowed decompressed protobuf payload size in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn max_decoded_bytes(&self) -> usize {
+        self.max_decoded_bytes
+    }
+
+    /// Returns the maximum allowed zstd decoder window size in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn max_zstd_window_bytes(&self) -> u64 {
+        self.max_zstd_window_bytes
+    }
+
     /// Sets the shared [`IngestConfig`].
     #[must_use]
     pub fn with_ingest(mut self, ingest: IngestConfig) -> Self {
@@ -116,12 +147,49 @@ impl Rw2Config {
         self
     }
 
+    /// Sets the maximum allowed compressed HTTP request body size in bytes.
+    pub fn with_max_compressed_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
+        if max_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_compressed_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        self.max_compressed_bytes = max_bytes;
+        Ok(self)
+    }
+
+    /// Sets the maximum allowed decompressed protobuf payload size in bytes.
+    pub fn with_max_decoded_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
+        if max_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_decoded_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        self.max_decoded_bytes = max_bytes;
+        Ok(self)
+    }
+
     /// Sets both compressed and decoded byte limits.
-    #[must_use]
-    pub const fn with_max_body_bytes(mut self, max_bytes: usize) -> Self {
+    pub fn with_max_body_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
+        if max_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_body_bytes must be greater than zero".to_owned(),
+            ));
+        }
         self.max_compressed_bytes = max_bytes;
         self.max_decoded_bytes = max_bytes;
-        self
+        Ok(self)
+    }
+
+    /// Sets the maximum allowed zstd decoder window size in bytes (at least 1 KiB per RFC 8878).
+    pub fn with_max_zstd_window_bytes(mut self, max_bytes: u64) -> Result<Self, IngestError> {
+        if max_bytes < MIN_ZSTD_WINDOW_BYTES {
+            return Err(IngestError::InvalidConfig(format!(
+                "max_zstd_window_bytes must be at least {MIN_ZSTD_WINDOW_BYTES}"
+            )));
+        }
+        self.max_zstd_window_bytes = max_bytes;
+        Ok(self)
     }
 }
 
@@ -1270,10 +1338,12 @@ mod tests {
         let ingest_cfg = IngestConfig::default()
             .with_replica_labels(["replica"])
             .unwrap();
-        let mut cfg = Rw2Config::default().with_ingest(ingest_cfg);
-        cfg.max_decoded_bytes = 256;
+        let cfg = Rw2Config::default()
+            .with_ingest(ingest_cfg)
+            .with_max_decoded_bytes(256)
+            .unwrap();
         let mut decoder = Rw2Decoder::new(cfg);
-        assert_eq!(decoder.config().max_decoded_bytes, 256);
+        assert_eq!(decoder.config().max_decoded_bytes(), 256);
 
         // Empty protobuf decodes cleanly to an empty batch.
         let empty = decoder.decode_protobuf(&[]).unwrap();

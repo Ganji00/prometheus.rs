@@ -270,8 +270,10 @@ fn zstd_enforces_decoded_size_limit_and_handles_multiframe() {
 
     // Keep max_compressed_bytes above zstd_bytes.len() so the zstd decoded-size guard is exercised.
     assert!(zstd_bytes.len() < raw_pb.len());
-    let mut decoded_limit_cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
-    decoded_limit_cfg.max_decoded_bytes = raw_pb.len() - 1;
+    let decoded_limit_cfg = Rw2Config::default()
+        .with_ingest(ingest_cfg.clone())
+        .with_max_decoded_bytes(raw_pb.len() - 1)
+        .unwrap();
     let mut limited_dec = Rw2Decoder::new(decoded_limit_cfg);
     let err = limited_dec
         .decode_compressed(Compression::Zstd, &zstd_bytes)
@@ -279,8 +281,10 @@ fn zstd_enforces_decoded_size_limit_and_handles_multiframe() {
     assert_eq!(err.http_status_code(), 413);
 
     // Exact decoded-byte boundary must succeed.
-    let mut exact_cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
-    exact_cfg.max_decoded_bytes = raw_pb.len();
+    let exact_cfg = Rw2Config::default()
+        .with_ingest(ingest_cfg.clone())
+        .with_max_decoded_bytes(raw_pb.len())
+        .unwrap();
     let mut exact_dec = Rw2Decoder::new(exact_cfg);
     let exact_out = exact_dec
         .decode_compressed(Compression::Zstd, &zstd_bytes)
