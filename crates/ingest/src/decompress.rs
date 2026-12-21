@@ -13,10 +13,8 @@
 
 //! HTTP framing validation and bounded decompression for Remote Write 2.0 payloads.
 
-use std::io::Read;
-
 use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
 use crate::error::IngestError;
 
@@ -271,47 +269,69 @@ impl Decompressor {
                 let mut cursor = compressed;
                 // Support both single-frame and concatenated multi-frame zstd streams.
                 while !cursor.is_empty() {
-                    let mut stream =
-                        match StreamingDecoder::new_with_decoder(&mut cursor, &mut self.zstd) {
-                            Ok(stream) => stream,
-                            Err(FrameDecoderError::ReadFrameHeaderError(
-                                ReadFrameHeaderError::SkipFrame { length, .. },
-                            )) => {
-                                // Per RFC 8878 §3.1.2, decoders must skip skippable frames.
-                                let skip = length as usize;
-                                cursor = cursor.get(skip..).ok_or_else(|| {
-                                    IngestError::Decompress(
-                                        "truncated zstd skippable frame".to_owned(),
-                                    )
-                                })?;
-                                continue;
-                            }
-                            Err(e) => {
-                                return Err(IngestError::Decompress(format!("zstd header: {e}")));
-                            }
-                        };
+                    match self.zstd.init(&mut cursor) {
+                        Ok(()) => {}
+                        Err(FrameDecoderError::ReadFrameHeaderError(
+                            ReadFrameHeaderError::SkipFrame { length, .. },
+                        )) => {
+                            // Per RFC 8878 §3.1.2, decoders must skip skippable frames.
+                            let skip = usize::try_from(length).map_err(|_| {
+                                IngestError::Decompress("truncated zstd skippable frame".to_owned())
+                            })?;
+                            cursor = cursor.get(skip..).ok_or_else(|| {
+                                IngestError::Decompress("truncated zstd skippable frame".to_owned())
+                            })?;
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(IngestError::Decompress(format!("zstd header: {e}")));
+                        }
+                    }
+
                     let remaining_bytes = max_decoded_bytes.saturating_sub(self.buf.len());
+                    let declared_size = self.zstd.content_size();
                     // Reject frames whose declared Frame_Content_Size exceeds the remaining
                     // budget before decoding any blocks.
-                    if stream.decoder.content_size() > remaining_bytes as u64 {
+                    if declared_size > remaining_bytes as u64 {
                         return Err(IngestError::PayloadTooLarge {
                             limit: max_decoded_bytes,
                         });
                     }
-                    let remaining_budget = remaining_bytes.saturating_add(1);
-                    let mut limited = (&mut stream).take(remaining_budget as u64);
-                    limited
-                        .read_to_end(&mut self.buf)
-                        .map_err(|e| IngestError::Decompress(format!("zstd decode: {e}")))?;
-                    if self.buf.len() > max_decoded_bytes {
-                        return Err(IngestError::PayloadTooLarge {
-                            limit: max_decoded_bytes,
-                        });
+                    if declared_size > 0 {
+                        // Cap speculative reserve so a tiny forged FCS cannot preallocate 32 MiB
+                        // before block decoding detects truncation.
+                        let reserve = (declared_size as usize)
+                            .min(cursor.len().saturating_mul(16))
+                            .min(remaining_bytes);
+                        self.buf.reserve(reserve);
                     }
+
+                    // Decode block by block and drain directly via `collect_to_writer` to avoid
+                    // `Read::read_to_end` zero-filling spare capacity while still bounding memory.
+                    loop {
+                        let avail = self.zstd.can_collect();
+                        if avail > 0 {
+                            if self.buf.len().saturating_add(avail) > max_decoded_bytes {
+                                return Err(IngestError::PayloadTooLarge {
+                                    limit: max_decoded_bytes,
+                                });
+                            }
+                            self.zstd.collect_to_writer(&mut self.buf).map_err(|e| {
+                                IngestError::Decompress(format!("zstd decode: {e}"))
+                            })?;
+                        }
+                        if self.zstd.is_finished() {
+                            break;
+                        }
+                        self.zstd
+                            .decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBlocks(1))
+                            .map_err(|e| IngestError::Decompress(format!("zstd decode: {e}")))?;
+                    }
+
                     // ruzstd records and hashes the optional 4-byte content checksum but never
                     // compares them, so verify integrity explicitly after draining the frame.
-                    if let Some(expected) = stream.decoder.get_checksum_from_data()
-                        && stream.decoder.get_calculated_checksum() != Some(expected)
+                    if let Some(expected) = self.zstd.get_checksum_from_data()
+                        && self.zstd.get_calculated_checksum() != Some(expected)
                     {
                         return Err(IngestError::Decompress(
                             "zstd content checksum mismatch".to_owned(),
