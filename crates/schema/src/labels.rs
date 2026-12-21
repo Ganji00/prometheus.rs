@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use arrow_array::builder::{StringViewBuilder, make_view};
 use arrow_array::{ArrayRef, BinaryViewArray, StructArray};
-use arrow_buffer::{Buffer, NullBufferBuilder, ScalarBuffer};
+use arrow_buffer::{Buffer, NullBuffer, NullBufferBuilder, ScalarBuffer};
 use arrow_schema::{ArrowError, DataType, Field, Fields};
 use parquet_variant::{
     ObjectBuilder, ParentState, ReadOnlyMetadataBuilder, ValueBuilder, VariantMetadata,
@@ -134,12 +134,23 @@ impl MetadataColumn {
             .map(|(offset, dict)| make_view(dict, 0, offset as u32))
             .collect();
         let views: ScalarBuffer<u128> = self.row_dicts.iter().map(|&d| dict_views[d]).collect();
-        Ok(BinaryViewArray::try_new(
-            views,
-            vec![self.bytes.clone()],
-            None,
-        )?)
+        binary_view_array(views, self.bytes.clone(), None)
     }
+}
+
+/// Longest value an Arrow view stores inline instead of pointing into a data buffer.
+const MAX_INLINE_VIEW_LEN: u32 = 12;
+
+/// Builds an array of `views` into `bytes`, dropping `bytes` when every view is inline.
+fn binary_view_array(
+    views: ScalarBuffer<u128>,
+    bytes: Buffer,
+    nulls: Option<NullBuffer>,
+) -> Result<BinaryViewArray> {
+    // The low 32 bits of a view hold the value length.
+    let uses_buffer = views.iter().any(|&view| view as u32 > MAX_INLINE_VIEW_LEN);
+    let buffers = if uses_buffer { vec![bytes] } else { Vec::new() };
+    Ok(BinaryViewArray::try_new(views, buffers, nulls)?)
 }
 
 /// Arrow view offsets are 32-bit, so a buffer that views point into must not outgrow them.
@@ -206,11 +217,7 @@ fn build_residual_values(
             make_view(&bytes[offset..end], 0, offset as u32)
         })
         .collect();
-    Ok(BinaryViewArray::try_new(
-        views,
-        vec![bytes],
-        nulls.finish(),
-    )?)
+    binary_view_array(views, bytes, nulls.finish())
 }
 
 /// Builds `typed_value`: one `{value, typed_value}` struct per hot label.
@@ -347,19 +354,57 @@ mod tests {
 
     #[test]
     fn shares_metadata_between_rows_with_the_same_label_names() {
-        let a = labels(&[("handler", "/metrics"), ("job", "api")]);
-        let b = labels(&[("handler", "/metrics"), ("region", "eu")]);
-        let data_len = |sets: &[Labels]| {
-            let column = build(&["job".to_owned()], sets);
-            let metadata = column.as_struct().column(0).as_binary_view().clone();
-            metadata
-                .data_buffers()
-                .iter()
-                .map(|d| d.len())
-                .sum::<usize>()
+        // Every row has different label values, so only the names can match.
+        let column = build(
+            &["job".to_owned()],
+            &[
+                labels(&[("handler", "/metrics"), ("job", "api")]),
+                labels(&[("handler", "/query"), ("job", "web")]),
+                labels(&[("handler", "/metrics"), ("region", "eu")]),
+                labels(&[("handler", "/rules"), ("job", "db")]),
+                labels(&[("handler", "/query"), ("region", "us")]),
+            ],
+        );
+        let metadata = column.as_struct().column(0).as_binary_view();
+        // These dictionaries are too long to inline, so equal views point at the same bytes.
+        let views = metadata.views();
+        assert_eq!(views[1], views[0]);
+        assert_eq!(views[3], views[0]);
+        assert_eq!(views[4], views[2]);
+        assert_ne!(views[2], views[0]);
+        let stored: usize = metadata.data_buffers().iter().map(|b| b.len()).sum();
+        assert_eq!(stored, metadata.value(0).len() + metadata.value(2).len());
+    }
+
+    #[test]
+    fn keeps_data_buffers_only_when_a_view_needs_them() {
+        let hot = ["job".to_owned()];
+        let num_buffers = |sets: &[Labels]| {
+            let column = build(&hot, sets);
+            assert_eq!(column.as_struct(), &encode_then_shred(&hot, sets));
+            [0, 1].map(|i| {
+                let array = column.as_struct().column(i).as_binary_view();
+                array.data_buffers().len()
+            })
         };
-        let distinct = data_len(&[a.clone(), b.clone()]);
-        assert!(distinct > 0);
-        assert_eq!(data_len(&[a.clone(), a.clone(), b.clone(), a, b]), distinct);
+        // Short names and values are inlined, and rows with only hot labels are null.
+        let inline = labels(&[("le", "0.005")]);
+        let only_hot = labels(&[("job", "api")]);
+        assert_eq!(num_buffers(&[inline.clone(), only_hot.clone()]), [0, 0]);
+        assert_eq!(num_buffers(&[only_hot]), [0, 0]);
+
+        // The encoded `le` object is 5 bytes of header, 1 byte of string header and the value.
+        let residual_len = |value: &str| {
+            let column = build(&hot, &[labels(&[("le", value)])]);
+            column.as_struct().column(1).as_binary_view().value(0).len()
+        };
+        assert_eq!(residual_len("123456"), 12);
+        assert_eq!(num_buffers(&[labels(&[("le", "123456")])]), [0, 0]);
+        assert_eq!(residual_len("1234567"), 13);
+        // One long value is enough to keep the buffer for the whole column.
+        let long = labels(&[("le", "1234567")]);
+        assert_eq!(num_buffers(&[inline.clone(), long]), [0, 1]);
+        let long_name = labels(&[("a_long_label_name", "x")]);
+        assert_eq!(num_buffers(&[inline, long_name]), [1, 0]);
     }
 }

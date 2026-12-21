@@ -328,8 +328,33 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
 
+    use parquet_variant_compute::{VariantArray, unshred_variant};
+
     use super::*;
     use crate::{STALE_NAN, is_stale_nan, validate_schema};
+
+    /// Decodes the `labels` column of every row into `(name, value)` pairs.
+    fn decode_labels(batch: &RecordBatch) -> Vec<Vec<(String, String)>> {
+        let column = batch.column_by_name(COL_LABELS).unwrap();
+        let labels = unshred_variant(&VariantArray::try_new(column).unwrap()).unwrap();
+        (0..labels.len())
+            .map(|row| {
+                let value = labels.value(row);
+                let object = value.as_object().unwrap();
+                object
+                    .iter()
+                    .map(|(k, v)| (k.to_owned(), v.as_string().unwrap().to_owned()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn pairs(labels: &[(&str, &str)]) -> Vec<(String, String)> {
+        labels
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
 
     #[test]
     fn builds_sorted_shredded_batch_with_stale_nan_and_meta() {
@@ -396,6 +421,21 @@ mod tests {
         let sids = built.batch.column(1).as_primitive::<UInt64Type>();
         assert_eq!(sids.value(1), sids.value(2));
 
+        // Labels follow their rows through the sort, and both z_metric chunks carry the full set.
+        let z_labels = pairs(&[
+            ("handler", "/metrics"),
+            ("namespace", "prod"),
+            ("replica", "a"),
+        ]);
+        assert_eq!(
+            decode_labels(&built.batch),
+            [
+                pairs(&[("job", "api"), ("namespace", "dev")]),
+                z_labels.clone(),
+                z_labels,
+            ]
+        );
+
         // Verify STALE_NAN bit pattern preserved in the second sample of row 1.
         let samples = built.batch.column(5).as_list::<i32>();
         let values = samples
@@ -435,10 +475,17 @@ mod tests {
         assert!(b.push_series("up", [], []).is_err());
 
         // Unsorted duplicate timestamps: last write wins (value 9.0 at ts=2000).
-        // Duplicate label `job` cleared to `""` must be removed.
+        // Duplicate labels cleared to `""` must be removed, both hot (`job`) and not (`handler`).
         b.push_series(
             "up",
-            [("job", "api"), ("job", ""), ("namespace", "prod")],
+            [
+                ("job", "api"),
+                ("job", ""),
+                ("handler", "/metrics"),
+                ("handler", ""),
+                ("namespace", "prod"),
+                ("zone", ""),
+            ],
             [
                 Sample::new(2000, 2.0),
                 Sample::new(1000, 1.0),
@@ -452,6 +499,10 @@ mod tests {
         assert_eq!(built.meta.min_ts, 1000);
         assert_eq!(built.meta.max_ts, 2000);
         assert!(!built.meta.hot_label_bounds.contains_key("job"));
+        assert_eq!(
+            decode_labels(&built.batch),
+            [pairs(&[("namespace", "prod")])]
+        );
 
         let samples = built.batch.column(5).as_list::<i32>();
         let values = samples
@@ -500,5 +551,22 @@ mod tests {
             .as_primitive::<Float64Type>();
         // `a_job` sorts before `b_job` even though its `instance` is lexicographically larger.
         assert_eq!(values.values(), &[1.0, 2.0]);
+        assert_eq!(
+            decode_labels(&built.batch),
+            [
+                pairs(&[
+                    ("cluster", "c1"),
+                    ("instance", "10.0.0.9"),
+                    ("job", "a_job"),
+                    ("namespace", "ns2"),
+                ]),
+                pairs(&[
+                    ("cluster", "c1"),
+                    ("instance", "10.0.0.1"),
+                    ("job", "b_job"),
+                    ("namespace", "ns1"),
+                ]),
+            ]
+        );
     }
 }
