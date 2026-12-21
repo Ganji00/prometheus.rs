@@ -30,7 +30,7 @@ use arrow_array::{
     TimestampMillisecondArray,
 };
 use benchfmt::{ProcessAlloc, Suite};
-use prometheus_schema::{Sample, SchemaConfig};
+use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
 use prometheus_storage::{BatchLayout, Limits, MemTable, MetricName, SeriesRef};
 
 // Counts all threads, because `Register` and `Commit` allocate on spawned ones.
@@ -145,6 +145,19 @@ fn arrow_batch(series: &[Series], samples_per_series: usize, dictionary: bool) -
     RecordBatch::try_from_iter(columns).expect("build input batch")
 }
 
+/// Canonical `chunk_hot_variant_v1` batch with one row per series.
+fn chunk_batch(series: &[Series], samples_per_series: usize) -> RecordBatch {
+    let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+    for s in series {
+        let labels = s.labels.iter().map(|(k, v)| (*k, v.as_str()));
+        let samples = (0..samples_per_series).map(|ts| Sample::new(ts as i64, 1.0));
+        builder
+            .push_series(&s.name, labels, samples)
+            .expect("push series");
+    }
+    builder.finish().expect("build chunk batch").batch
+}
+
 fn main() {
     let series = series_fixture();
     let series = series.as_slice();
@@ -245,6 +258,25 @@ fn main() {
                 },
             );
         }
+    }
+    for per_series in [1, 10, 100] {
+        suite = suite.bench(
+            format!("AppendChunkBatch/rows=10k/samples_per_series={per_series}"),
+            move |b| {
+                let table = new_table();
+                let batch = chunk_batch(&series[..10_000 / per_series], per_series);
+                b.report_allocs();
+                b.set_bytes((10_000 * size_of::<Sample>()) as u64);
+                b.reset_timer();
+                while b.keep_running() {
+                    let mut appender = table.appender();
+                    appender
+                        .append_chunk_batch(&batch)
+                        .expect("append chunk batch");
+                    appender.rollback();
+                }
+            },
+        );
     }
 
     for per_series in [1, 10] {
