@@ -894,15 +894,22 @@ mod tests {
     fn rejects_invalid_rw2_requests_with_400() {
         let mut decoder = Rw2Decoder::default();
 
+        let assert_invalid_req = |decoder: &mut Rw2Decoder, req: &TestRequest, needle: &str| {
+            let err = decoder.decode_protobuf(&req.encode_to_vec()).unwrap_err();
+            assert!(
+                matches!(err, IngestError::InvalidRequest(_)),
+                "expected InvalidRequest containing {needle:?}, got {err:?}"
+            );
+            assert_eq!(err.http_status_code(), 400);
+            assert!(
+                err.to_string().contains(needle),
+                "expected error containing {needle:?}, got: {err}"
+            );
+        };
+
         // symbols[0] != ""
         let bad_sym0 = make_req(&["not_empty"], vec![]);
-        assert_eq!(
-            decoder
-                .decode_protobuf(&bad_sym0.encode_to_vec())
-                .unwrap_err()
-                .http_status_code(),
-            400
-        );
+        assert_invalid_req(&mut decoder, &bad_sym0, "symbols[0]");
 
         // Odd labels_refs
         let odd_refs = make_req(
@@ -917,13 +924,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        assert_eq!(
-            decoder
-                .decode_protobuf(&odd_refs.encode_to_vec())
-                .unwrap_err()
-                .http_status_code(),
-            400
-        );
+        assert_invalid_req(&mut decoder, &odd_refs, "odd labels_refs");
 
         // Duplicate label names (even when unsorted)
         let dup_labels = make_req(
@@ -938,13 +939,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        assert_eq!(
-            decoder
-                .decode_protobuf(&dup_labels.encode_to_vec())
-                .unwrap_err()
-                .http_status_code(),
-            400
-        );
+        assert_invalid_req(&mut decoder, &dup_labels, "duplicate label name");
 
         // Missing __name__
         let no_name = make_req(
@@ -959,13 +954,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        assert_eq!(
-            decoder
-                .decode_protobuf(&no_name.encode_to_vec())
-                .unwrap_err()
-                .http_status_code(),
-            400
-        );
+        assert_invalid_req(&mut decoder, &no_name, "missing required __name__");
 
         // Empty TimeSeries and exemplar-only TimeSeries are rejected per Go write_handler.go.
         for bad_ts in [
@@ -984,13 +973,7 @@ mod tests {
             },
         ] {
             let req = make_req(&["", "__name__", "up"], vec![bad_ts]);
-            assert_eq!(
-                decoder
-                    .decode_protobuf(&req.encode_to_vec())
-                    .unwrap_err()
-                    .http_status_code(),
-                400
-            );
+            assert_invalid_req(&mut decoder, &req, "at least one sample or histogram");
         }
 
         // Mixed samples and histograms on the same TimeSeries are accepted per Go write_handler.go.
@@ -1012,73 +995,142 @@ mod tests {
         assert_eq!(out.stats.skipped_histograms, 1);
 
         // Out-of-bounds metadata refs and invalid exemplar labels_refs are rejected with 400.
-        for bad_ts in [
-            TestTimeSeries {
-                labels_refs: vec![1, 2],
-                samples: vec![TestSample {
-                    value: 1.0,
-                    timestamp: 1,
-                    start_timestamp: 0,
-                }],
-                metadata: Some(TestMetadata {
-                    r#type: 1,
-                    help_ref: 99,
-                    unit_ref: 0,
-                }),
-                ..Default::default()
-            },
-            TestTimeSeries {
-                labels_refs: vec![1, 2],
-                samples: vec![TestSample {
-                    value: 1.0,
-                    timestamp: 1,
-                    start_timestamp: 0,
-                }],
-                metadata: Some(TestMetadata {
-                    r#type: 1,
-                    help_ref: 0,
-                    unit_ref: 99,
-                }),
-                ..Default::default()
-            },
-            TestTimeSeries {
-                labels_refs: vec![1, 2],
-                samples: vec![TestSample {
-                    value: 1.0,
-                    timestamp: 1,
-                    start_timestamp: 0,
-                }],
-                exemplars: vec![TestExemplar {
-                    labels_refs: vec![1],
-                    value: 1.0,
-                    timestamp: 1,
-                }],
-                ..Default::default()
-            },
-            TestTimeSeries {
-                labels_refs: vec![1, 2],
-                samples: vec![TestSample {
-                    value: 1.0,
-                    timestamp: 1,
-                    start_timestamp: 0,
-                }],
-                exemplars: vec![TestExemplar {
-                    labels_refs: vec![1, 99],
-                    value: 1.0,
-                    timestamp: 1,
-                }],
-                ..Default::default()
-            },
+        for (bad_ts, needle) in [
+            (
+                TestTimeSeries {
+                    labels_refs: vec![1, 2],
+                    samples: vec![TestSample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    metadata: Some(TestMetadata {
+                        r#type: 1,
+                        help_ref: 99,
+                        unit_ref: 0,
+                    }),
+                    ..Default::default()
+                },
+                "help_ref",
+            ),
+            (
+                TestTimeSeries {
+                    labels_refs: vec![1, 2],
+                    samples: vec![TestSample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    metadata: Some(TestMetadata {
+                        r#type: 1,
+                        help_ref: 0,
+                        unit_ref: 99,
+                    }),
+                    ..Default::default()
+                },
+                "unit_ref",
+            ),
+            (
+                TestTimeSeries {
+                    labels_refs: vec![1, 2],
+                    samples: vec![TestSample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    exemplars: vec![
+                        TestExemplar {
+                            labels_refs: vec![1],
+                            value: 1.0,
+                            timestamp: 1,
+                        },
+                        // Second valid exemplar must not overwrite the first exemplar's error.
+                        TestExemplar {
+                            labels_refs: vec![1, 2],
+                            value: 1.0,
+                            timestamp: 2,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                "exemplar[0] has odd labels_refs",
+            ),
+            (
+                TestTimeSeries {
+                    labels_refs: vec![1, 2],
+                    samples: vec![TestSample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    exemplars: vec![TestExemplar {
+                        labels_refs: vec![1, 99],
+                        value: 1.0,
+                        timestamp: 1,
+                    }],
+                    ..Default::default()
+                },
+                "exemplar[0] symbol ref 99 out of bounds",
+            ),
+            (
+                // Missing __name__ takes precedence over exemplar semantic errors.
+                TestTimeSeries {
+                    labels_refs: vec![],
+                    samples: vec![TestSample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    exemplars: vec![TestExemplar {
+                        labels_refs: vec![99],
+                        value: 1.0,
+                        timestamp: 1,
+                    }],
+                    ..Default::default()
+                },
+                "missing required __name__",
+            ),
         ] {
             let req = make_req(&["", "__name__", "up"], vec![bad_ts]);
-            assert_eq!(
-                decoder
-                    .decode_protobuf(&req.encode_to_vec())
-                    .unwrap_err()
-                    .http_status_code(),
-                400
-            );
+            assert_invalid_req(&mut decoder, &req, needle);
         }
+
+        // Unpacked exemplar labels_refs (wire type 0) + unknown field: valid and OOB cases,
+        // plus invalid wire type on exemplar labels_refs returning ProtoDecode.
+        let mut wire_prefix = Vec::new();
+        for sym in ["", "__name__", "up", "trace_id", "abc"] {
+            push_len_field(&mut wire_prefix, 4, sym.as_bytes());
+        }
+        // Valid unpacked exemplar labels_refs [3, 4] + unknown varint field 9=1.
+        let mut ok_ex_ts = vec![0x0a, 0x02, 0x01, 0x02, 0x12, 0x00];
+        let ex_valid = [0x08, 0x03, 0x08, 0x04, 0x48, 0x01];
+        push_len_field(&mut ok_ex_ts, 4, &ex_valid);
+        let mut ok_ex_wire = wire_prefix.clone();
+        push_len_field(&mut ok_ex_wire, 5, &ok_ex_ts);
+        let out = decoder.decode_protobuf(&ok_ex_wire).unwrap();
+        assert_eq!(out.stats.skipped_exemplars, 1);
+
+        // Unpacked exemplar labels_refs with OOB index [3, 99] -> InvalidRequest.
+        let mut oob_ex_ts = vec![0x0a, 0x02, 0x01, 0x02, 0x12, 0x00];
+        let ex_oob = [0x08, 0x03, 0x08, 0x63];
+        push_len_field(&mut oob_ex_ts, 4, &ex_oob);
+        let mut oob_ex_wire = wire_prefix.clone();
+        push_len_field(&mut oob_ex_wire, 5, &oob_ex_ts);
+        let err = decoder.decode_protobuf(&oob_ex_wire).unwrap_err();
+        assert!(
+            matches!(err, IngestError::InvalidRequest(_)),
+            "got: {err:?}"
+        );
+        assert!(err.to_string().contains("exemplar[0]"), "got: {err}");
+
+        // Invalid wire type (fixed64) on exemplar labels_refs -> ProtoDecode.
+        let mut bad_ex_wt_ts = vec![0x0a, 0x02, 0x01, 0x02, 0x12, 0x00];
+        let ex_bad_wt = [0x09, 0, 0, 0, 0, 0, 0, 0, 0];
+        push_len_field(&mut bad_ex_wt_ts, 4, &ex_bad_wt);
+        let mut bad_ex_wt_wire = wire_prefix;
+        push_len_field(&mut bad_ex_wt_wire, 5, &bad_ex_wt_ts);
+        let err = decoder.decode_protobuf(&bad_ex_wt_wire).unwrap_err();
+        assert!(matches!(err, IngestError::ProtoDecode(_)), "got: {err:?}");
     }
 
     #[test]
@@ -1267,13 +1319,12 @@ mod tests {
         ];
         bad_meta_req.push(bad_meta_ts.len() as u8);
         bad_meta_req.extend_from_slice(&bad_meta_ts);
-        assert_eq!(
-            decoder
-                .decode_protobuf(&bad_meta_req)
-                .unwrap_err()
-                .http_status_code(),
-            400
+        let err = decoder.decode_protobuf(&bad_meta_req).unwrap_err();
+        assert!(
+            matches!(err, IngestError::InvalidRequest(_)),
+            "got: {err:?}"
         );
+        assert!(err.to_string().contains("unit_ref"), "got: {err}");
 
         // Duplicate label name via distinct symbol indices must fail on both sorted and unsorted
         // label sequences.

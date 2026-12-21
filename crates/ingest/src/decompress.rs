@@ -890,6 +890,8 @@ mod tests {
                 512,
             )
             .unwrap_err();
+        assert!(matches!(err, IngestError::Decompress(_)), "got: {err:?}");
+        assert!(err.to_string().contains("window size"), "got: {err}");
         assert_eq!(err.http_status_code(), 400);
 
         // Same Decompressor instance recovers cleanly for both encodings after errors.

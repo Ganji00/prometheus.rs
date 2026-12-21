@@ -297,6 +297,11 @@ fn zstd_enforces_decoded_size_limit_and_handles_multiframe() {
     let err = exact_dec
         .decode_compressed(Compression::Zstd, &bad_checksum)
         .unwrap_err();
+    assert!(
+        matches!(err, prometheus_ingest::IngestError::Decompress(_)),
+        "got: {err:?}"
+    );
+    assert!(err.to_string().contains("checksum"), "got: {err}");
     assert_eq!(err.http_status_code(), 400);
 
     // Multi-frame zstd payload (split raw_pb across two frames) must decode identically, and must
