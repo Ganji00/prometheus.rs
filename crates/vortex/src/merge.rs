@@ -708,11 +708,18 @@ fn merge_batches_with_groups(
 /// Merges overlapping `.vortex` buffers into one canonically sorted `.vortex` buffer and
 /// finalized [`FileMeta`] (with `size_bytes` populated).
 ///
-/// Later buffers in `buffers` win when two inputs contain the same `(series_id, timestamp_ms)`.
+/// Later buffers in `buffers` win when two inputs contain the same
+/// `(__name__, [hot_labels], series_id, timestamp_ms)`. Schema, sort-order, residual-label
+/// collision, within-input precedence, and `max_samples_per_chunk` rules match
+/// [`merge_overlapping_batches`].
 ///
 /// All decoded input batches are held in memory at once and combined into a single output batch
 /// (at most `i32::MAX` total samples), targeting small local merges rather than streaming
 /// bounded-memory compaction.
+///
+/// Opening buffers, decoding Vortex chunks into Arrow, and running [`merge_overlapping_batches`]
+/// execute synchronously on the calling async task. Callers on a latency-sensitive Tokio runtime
+/// should offload large merges to `tokio::task::spawn_blocking` or a dedicated CPU pool.
 pub async fn merge_overlapping_buffers(
     session: &VortexSession,
     buffers: &[(ByteBuffer, SchemaRef)],
@@ -765,11 +772,18 @@ pub async fn merge_overlapping_buffers(
 /// Reads and merges overlapping local `.vortex` files into an in-memory `.vortex` [`ByteBuffer`]
 /// and finalized [`FileMeta`] (suitable for uploading directly to object storage).
 ///
-/// Later files in `inputs` win when two files contain the same `(series_id, timestamp_ms)`.
+/// Later files in `inputs` win when two files contain the same
+/// `(__name__, [hot_labels], series_id, timestamp_ms)`. Schema, sort-order, residual-label
+/// collision, within-input precedence, and `max_samples_per_chunk` rules match
+/// [`merge_overlapping_batches`].
 ///
 /// All decoded input files are held in memory at once and combined into a single output batch (at
 /// most `i32::MAX` total samples), targeting small local merges rather than streaming
 /// bounded-memory compaction.
+///
+/// Decoding Vortex chunks into Arrow and running [`merge_overlapping_batches`] execute
+/// synchronously on the calling async task. Callers on a latency-sensitive Tokio runtime should
+/// offload large merges to `tokio::task::spawn_blocking` or a dedicated CPU pool.
 pub async fn merge_overlapping_files_to_bytes<P: AsRef<Path>>(
     session: &VortexSession,
     inputs: &[P],
@@ -784,11 +798,19 @@ pub async fn merge_overlapping_files_to_bytes<P: AsRef<Path>>(
 /// Reads and merges overlapping local `.vortex` files and atomically writes the merged output to
 /// `output_path`, returning the finalized [`FileMeta`] with `size_bytes` populated.
 ///
-/// Later files in `inputs` win when two files contain the same `(series_id, timestamp_ms)`.
+/// Later files in `inputs` win when two files contain the same
+/// `(__name__, [hot_labels], series_id, timestamp_ms)`. Schema, sort-order, residual-label
+/// collision, within-input precedence, and `max_samples_per_chunk` rules match
+/// [`merge_overlapping_batches`]. Parent-directory, rename, and post-rename `fsync` semantics
+/// follow [`write_vortex_file`].
 ///
 /// All decoded input files are held in memory at once and combined into a single output batch (at
 /// most `i32::MAX` total samples), targeting small local merges rather than streaming
 /// bounded-memory compaction.
+///
+/// Decoding Vortex chunks into Arrow and running [`merge_overlapping_batches`] execute
+/// synchronously on the calling async task. Callers on a latency-sensitive Tokio runtime should
+/// offload large merges to `tokio::task::spawn_blocking` or a dedicated CPU pool.
 pub async fn merge_overlapping_files<P: AsRef<Path>>(
     session: &VortexSession,
     inputs: &[P],
