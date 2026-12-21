@@ -491,10 +491,24 @@ impl Decompressor {
 
                     // Decode block by block and drain directly via `collect_to_writer` to avoid
                     // `Read::read_to_end` zero-filling spare capacity while still bounding memory.
+                    let frame_start = self.buf.len();
+                    let window_usize = usize::try_from(frame_window_size).unwrap_or(usize::MAX);
+                    let mut known_decoded_in_frame = 0usize;
                     loop {
                         let avail = self.zstd.can_collect();
                         if avail > 0 {
-                            if self.buf.len().saturating_add(avail) > max_decoded_bytes {
+                            let finished = self.zstd.is_finished();
+                            // While decoding, `can_collect()` withholds `window_size` bytes still
+                            // buffered in `ruzstd`, so include them in the decoded-byte check.
+                            let total_decoded = if finished {
+                                self.buf.len().saturating_add(avail)
+                            } else {
+                                self.buf
+                                    .len()
+                                    .saturating_add(avail)
+                                    .saturating_add(window_usize)
+                            };
+                            if total_decoded > max_decoded_bytes {
                                 return Err(IngestError::PayloadTooLarge {
                                     limit: max_decoded_bytes,
                                 });
@@ -502,9 +516,29 @@ impl Decompressor {
                             self.zstd.collect_to_writer(&mut self.buf).map_err(|e| {
                                 IngestError::Decompress(format!("zstd decode: {e}"))
                             })?;
+                            known_decoded_in_frame =
+                                known_decoded_in_frame.max(self.buf.len() - frame_start);
                         }
                         if self.zstd.is_finished() {
                             break;
+                        }
+                        // Peek the 3-byte Zstd block header (RFC 8878 §3.1.1.2) so Raw/RLE blocks
+                        // cannot expand past `max_decoded_bytes` while hidden inside a larger window.
+                        if let Some((hdr, _)) = cursor.split_first_chunk::<3>() {
+                            let bh = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], 0]);
+                            let block_type = (bh >> 1) & 0x03;
+                            if block_type == 0 || block_type == 1 {
+                                let block_size = (bh >> 3) as usize;
+                                known_decoded_in_frame =
+                                    known_decoded_in_frame.saturating_add(block_size);
+                                if frame_start.saturating_add(known_decoded_in_frame)
+                                    > max_decoded_bytes
+                                {
+                                    return Err(IngestError::PayloadTooLarge {
+                                        limit: max_decoded_bytes,
+                                    });
+                                }
+                            }
                         }
                         self.zstd
                             .decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBlocks(1))
@@ -890,5 +924,40 @@ mod tests {
         assert!(dec.zstd_oversized);
         dec.trim_buffers();
         assert!(!dec.zstd_oversized);
+    }
+
+    #[test]
+    fn zstd_rejects_rle_bomb_under_larger_window_before_decoding() {
+        let mut dec = Decompressor::new();
+        // Streaming frame (no FCS) with 8 MiB window and a single 64 KiB RLE block (type=1, last=1).
+        let rle_size = 64u32 * 1024;
+        let bh = (rle_size << 3) | (1 << 1) | 1;
+        let bh_bytes = bh.to_le_bytes();
+        let rle_bomb = [
+            0x28,
+            0xb5,
+            0x2f,
+            0xfd, // Zstd magic
+            0x00, // FHD: Single_Segment=0, no FCS
+            0x68, // Window_Descriptor: 8 MiB
+            bh_bytes[0],
+            bh_bytes[1],
+            bh_bytes[2],
+            b'A', // RLE repeated byte
+        ];
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &rle_bomb,
+                DEFAULT_MAX_BODY_BYTES,
+                4096,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit: 4096 }),
+            "got: {err}"
+        );
+        assert_eq!(dec.buf.capacity(), 0);
     }
 }
