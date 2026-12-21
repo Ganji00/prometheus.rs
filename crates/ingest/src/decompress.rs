@@ -1091,4 +1091,114 @@ mod tests {
             small
         );
     }
+
+    #[test]
+    fn zstd_multiblock_midframe_drain_limit_checksum_and_forged_fcs_reserve_cap() {
+        let mut dec = Decompressor::new();
+
+        // Build a 4-block Zstd frame with a 1 KiB window (Window_Descriptor = 0x00) and no FCS:
+        // 4 raw blocks of 768 bytes each (3072 bytes total), guaranteeing can_collect() > 0 while
+        // !is_finished() so mid-frame draining and window-aware budget checks execute.
+        let mut expected = Vec::with_capacity(4 * 768);
+        let mut multiblock = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x00, // FHD: Single_Segment=0, no FCS, no checksum
+            0x00, // Window_Descriptor: 1 KiB
+        ];
+        for blk_idx in 0u8..4 {
+            let last = u32::from(blk_idx == 3);
+            let bh = (768u32 << 3) | last; // Raw block (type 0)
+            let bh_bytes = bh.to_le_bytes();
+            multiblock.extend_from_slice(&bh_bytes[..3]);
+            let chunk = vec![b'a' + blk_idx; 768];
+            multiblock.extend_from_slice(&chunk);
+            expected.extend_from_slice(&chunk);
+        }
+
+        let decoded = dec
+            .decompress(
+                Compression::Zstd,
+                &multiblock,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap();
+        assert_eq!(decoded, expected.as_slice());
+
+        // Mid-frame PayloadTooLarge without FCS (limit = 2000 < 3072 total).
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &multiblock,
+                DEFAULT_MAX_BODY_BYTES,
+                2000,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit: 2000 }),
+            "got: {err:?}"
+        );
+
+        // Multi-block compressed stream (> 256 KiB -> multiple 128 KiB compressed blocks) exercises
+        // mid-frame draining on compressed blocks (not only raw blocks) and mid-frame 413.
+        let mut large_payload = Vec::with_capacity(300 * 1024);
+        for i in 0..(300 * 1024usize) {
+            large_payload.push(((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8);
+        }
+        let large_zstd = ruzstd::encoding::compress_to_vec(
+            large_payload.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let decoded_large = dec
+            .decompress(
+                Compression::Zstd,
+                &large_zstd,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap();
+        assert_eq!(decoded_large, large_payload.as_slice());
+
+        // Same multi-block frame with Content_Checksum=1 and a bad trailing checksum fails after
+        // mid-frame drains with checksum mismatch.
+        let mut multiblock_bad_cksum = multiblock.clone();
+        multiblock_bad_cksum[4] = 0x04; // Content_Checksum_flag = 1
+        multiblock_bad_cksum.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &multiblock_bad_cksum,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert!(matches!(err, IngestError::Decompress(_)), "got: {err:?}");
+        assert!(err.to_string().contains("checksum"), "got: {err}");
+
+        // Header-only frame declaring 10 MiB FCS under DEFAULT_MAX_BODY_BYTES (32 MiB) reaches the
+        // speculative reserve cap, fails on truncated blocks with 400 Decompress, and never
+        // preallocates multi-MiB capacity.
+        let mut fresh_dec = Decompressor::new();
+        let mut forged_fcs = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x80, // FHD: Single_Segment=0, FCS_Flag=2 (4-byte FCS)
+            0x00, // Window_Descriptor: 1 KiB
+        ];
+        forged_fcs.extend_from_slice(&(10u32 * 1024 * 1024).to_le_bytes());
+        let err = fresh_dec
+            .decompress(
+                Compression::Zstd,
+                &forged_fcs,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert!(matches!(err, IngestError::Decompress(_)), "got: {err:?}");
+        assert!(fresh_dec.buf.capacity() <= 1024);
+    }
 }
