@@ -43,14 +43,15 @@ const NUM_METRICS: usize = 50;
 const COMMIT_SAMPLES: usize = 1 << 20;
 const THREADS: [usize; 3] = [1, 4, 8];
 
+const LIMITS: Limits = Limits {
+    max_sample_bytes: 64 << 20,
+    max_table_samples: 2 << 20,
+    max_series_bytes: 128 << 20,
+    series_idle_timeout: Duration::from_secs(900),
+};
+
 fn new_table() -> MemTable {
-    let limits = Limits {
-        max_sample_bytes: 64 << 20,
-        max_table_samples: 2 << 20,
-        max_series_bytes: 128 << 20,
-        series_idle_timeout: Duration::from_secs(900),
-    };
-    MemTable::new(SchemaConfig::default(), limits)
+    MemTable::new(SchemaConfig::default(), LIMITS)
 }
 
 struct Series {
@@ -268,6 +269,32 @@ fn main() {
                 }
             },
         );
+    }
+
+    // One op is registering a series, flushing one sample of it, and evicting it again, in a table that
+    // held `spike` other series before.
+    for spike in [0, NUM_SERIES] {
+        suite = suite.bench(format!("Flush/series=1/spike={spike}"), move |b| {
+            let mut limits = LIMITS;
+            limits.series_idle_timeout = Duration::ZERO;
+            let table = MemTable::new(SchemaConfig::default(), limits);
+            for s in &series[..spike] {
+                s.register(&table);
+            }
+            // The first call retires the series, the second one frees them.
+            table.rotate();
+            table.rotate();
+            b.report_allocs();
+            b.reset_timer();
+            while b.keep_running() {
+                let up = series[0].register(&table);
+                commit_all(&table, &[up], 1, 1);
+                table.rotate();
+                let sealed = table.next_flush().expect("a sealed table");
+                black_box(sealed.build().expect("build batch"));
+                sealed.finish();
+            }
+        });
     }
 
     suite.run();

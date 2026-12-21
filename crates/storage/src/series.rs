@@ -13,7 +13,8 @@
 
 //! Series registry that maps label sets to small integer indexes.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::mem;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -149,8 +150,11 @@ const LABELS_OVERHEAD_BYTES: usize = 96;
 ///
 /// That is up to 96 bytes in `slots`, 117 in `by_id`, 8 in `states`, and 12 each in `free` and
 /// `retired`. The sizes are for the worst moment, when a collection has just grown and its old
-/// allocation still exists. Collections do not shrink, so slots are charged even when free.
+/// allocation still exists. Free slots are charged too, until [`SeriesRegistry::shrink`] removes them.
 const SLOT_BYTES: usize = 256;
+
+/// The part of [`SLOT_BYTES`] that is for the slot's state, which is never freed.
+const STATE_BYTES: usize = 8;
 
 /// Set in a slot's state while its series is retired. The other bits count how often the slot was
 /// freed.
@@ -158,7 +162,8 @@ const RETIRED: u32 = 1;
 
 /// State of every slot, readable without a lock.
 ///
-/// A reference is valid while the state of its slot is the one it was issued with.
+/// A reference is valid while the state of its slot is the one it was issued with. States outlive their
+/// slots, so that old references stay invalid when a slot is removed and added again.
 #[derive(Debug)]
 pub(crate) struct SlotStates {
     /// Each bucket is twice as long as the one before, so growing never moves a state.
@@ -240,8 +245,10 @@ pub(crate) struct SeriesRegistry {
     by_id: HashMap<u64, u32, BuildHasherDefault<SeriesIdHasher>>,
     slots: Vec<Slot>,
     states: Arc<SlotStates>,
-    /// Free slots.
-    free: Vec<u32>,
+    /// Number of slots that have a state, including removed ones.
+    num_states: usize,
+    /// Free slots. The lowest is reused first, so that the last ones stay free and can be removed.
+    free: BinaryHeap<Reverse<u32>>,
     /// Slots that were retired together. Some may have been revived since.
     retired: Vec<u32>,
 }
@@ -253,7 +260,8 @@ impl SeriesRegistry {
             by_id: HashMap::default(),
             slots: Vec::new(),
             states: Arc::new(SlotStates::new()),
-            free: Vec::new(),
+            num_states: 0,
+            free: BinaryHeap::new(),
             retired: Vec::new(),
         }
     }
@@ -311,7 +319,13 @@ impl SeriesRegistry {
 
     fn insert(&mut self, labels: &CanonicalLabels<'_>) -> Result<u32> {
         let owned = SeriesLabels::new(labels)?;
-        let slot_bytes = if self.free.is_empty() { SLOT_BYTES } else { 0 };
+        let slot_bytes = if !self.free.is_empty() {
+            0
+        } else if self.slots.len() < self.num_states {
+            SLOT_BYTES - STATE_BYTES
+        } else {
+            SLOT_BYTES
+        };
         if self.slots.len() > u32::MAX as usize {
             return Err(Error::LimitExceeded("number of series"));
         }
@@ -326,13 +340,14 @@ impl SeriesRegistry {
             series_id: labels.series_id,
             last_used: AtomicU64::new(0),
         };
-        let index = if let Some(index) = self.free.pop() {
+        let index = if let Some(Reverse(index)) = self.free.pop() {
             self.slots[index as usize] = slot;
             index
         } else {
             let index = self.slots.len() as u32;
             self.states.allocate(index);
             self.slots.push(slot);
+            self.num_states = self.num_states.max(self.slots.len());
             index
         };
         self.by_id.insert(labels.series_id, index);
@@ -364,7 +379,7 @@ impl SeriesRegistry {
         self.has_retired()
     }
 
-    /// Frees all retired slots that have not been revived.
+    /// Frees all retired slots that have not been revived, and shrinks the registry if few are left.
     ///
     /// Nothing may hold samples from before the slots were retired.
     pub(crate) fn free_retired(&mut self) {
@@ -381,9 +396,29 @@ impl SeriesRegistry {
                 self.by_id.remove(&slot.series_id);
                 // The new state invalidates all references to the slot.
                 self.states.set(index, (state & !RETIRED).wrapping_add(2));
-                self.free.push(index);
+                self.free.push(Reverse(index));
             }
         }
+        self.shrink();
+    }
+
+    /// Removes the free slots at the end if they are at least half of all slots.
+    ///
+    /// Waiting for half of them keeps the cost of moving the others low compared to the evictions
+    /// that led to it.
+    fn shrink(&mut self) {
+        let last_used = self.slots.iter().rposition(|slot| slot.labels.is_some());
+        let len = last_used.map_or(0, |last| last + 1);
+        let removed = self.slots.len() - len;
+        if removed == 0 || removed < len {
+            return;
+        }
+        self.slots.truncate(len);
+        self.slots.shrink_to_fit();
+        self.free.retain(|&Reverse(index)| (index as usize) < len);
+        self.free.shrink_to_fit();
+        self.by_id.shrink_to_fit();
+        self.budget.release(removed * (SLOT_BYTES - STATE_BYTES));
     }
 
     /// Returns the memory held by the registry, never more than the limit.
@@ -488,17 +523,71 @@ mod tests {
         assert_eq!((registry.num_slots(), registry.bytes()), (2, limit));
         assert_eq!(registry.get_or_insert(&labels("b"), 0).unwrap(), (1, 0));
 
-        // Free slots stay charged, and only a label set that fits can reuse them.
+        // The state of a removed slot stays charged, and only a label set that fits can add it again.
         registry.touch([0].into_iter(), 1_000);
         registry.retire_idle(1_000, Duration::from_secs(1));
         registry.free_retired();
-        assert_eq!(registry.bytes(), limit - label_bytes);
+        assert_eq!(registry.num_slots(), 1);
+        assert_eq!(
+            registry.bytes(),
+            limit - label_bytes - (SLOT_BYTES - STATE_BYTES)
+        );
         assert!(matches!(
             registry.get_or_insert(&labels("longer"), 0),
             Err(Error::SeriesFull)
         ));
         assert_eq!(registry.get_or_insert(&labels("c"), 0).unwrap(), (1, 2));
         assert_eq!(registry.bytes(), limit);
+    }
+
+    /// Evicts all series except those in the slots of `used`.
+    fn evict_except(registry: &mut SeriesRegistry, used: &[u32], now_ms: u64) {
+        registry.touch(used.iter().copied(), now_ms);
+        registry.retire_idle(now_ms, Duration::from_millis(1));
+        registry.free_retired();
+    }
+
+    #[test]
+    fn shrinks_after_a_spike_without_reviving_old_references() {
+        let names: Vec<String> = (0..1_000).map(|i| format!("m{i:03}")).collect();
+        let label_bytes = SeriesLabels::new(&labels(&names[0])).unwrap().bytes();
+        let mut registry = SeriesRegistry::new(Budget::new(usize::MAX, None));
+        let add = |registry: &mut SeriesRegistry, name: usize| {
+            registry.get_or_insert(&labels(&names[name]), 0).unwrap()
+        };
+        for i in 0..1_000 {
+            assert_eq!(add(&mut registry, i), (i as u32, 0));
+        }
+        let peak = registry.bytes();
+        assert_eq!(peak, 1_000 * (label_bytes + SLOT_BYTES));
+
+        // Less than half can be removed, so free slots stay charged. The lowest one is reused first.
+        evict_except(&mut registry, &[3, 500], 1);
+        assert_eq!(registry.num_slots(), 1_000);
+        assert_eq!(registry.bytes(), 2 * label_bytes + 1_000 * SLOT_BYTES);
+        assert_eq!(add(&mut registry, 7), (0, 2));
+
+        evict_except(&mut registry, &[0, 3], 2);
+        assert_eq!(registry.num_slots(), 4);
+        assert!(registry.slots.capacity() < 10 && registry.by_id.capacity() < 10);
+        assert!(registry.free.capacity() < 10);
+        let small = 2 * label_bytes + 4 * SLOT_BYTES + 996 * STATE_BYTES;
+        assert_eq!(registry.bytes(), small);
+        assert_eq!(registry.get(&labels("m003"), 2).unwrap(), Some((3, 0)));
+
+        // Slots that are added again continue with their old state.
+        assert_eq!(add(&mut registry, 10), (1, 2));
+        assert_eq!(add(&mut registry, 11), (2, 2));
+        assert_eq!(add(&mut registry, 12), (4, 2));
+        for i in 0..1_000 {
+            add(&mut registry, i);
+        }
+        assert_eq!(registry.num_slots(), 1_000);
+        assert_eq!(registry.bytes(), peak);
+
+        evict_except(&mut registry, &[], 3);
+        assert_eq!(registry.num_slots(), 0);
+        assert_eq!(registry.bytes(), 1_000 * STATE_BYTES);
     }
 
     #[test]

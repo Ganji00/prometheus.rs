@@ -146,6 +146,9 @@ pub struct Limits {
 ///
 /// The memory of evicted series is released later, once no appender, table, or snapshot from before
 /// the eviction is left. One that stays around for long therefore delays further evictions.
+///
+/// After a spike of series, the bookkeeping shrinks as well, except for 8 bytes per series of the
+/// peak. A long-lived series that was added during the spike can delay that, because series do not move.
 #[derive(Debug)]
 pub struct MemTable {
     id: u32,
