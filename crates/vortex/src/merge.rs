@@ -433,6 +433,15 @@ pub fn merge_overlapping_batches(
     batches: &[RecordBatch],
     max_samples_per_chunk: Option<usize>,
 ) -> Result<BuiltBatch> {
+    merge_batches_with_groups(batches, "batch", None, max_samples_per_chunk)
+}
+
+fn merge_batches_with_groups(
+    batches: &[RecordBatch],
+    input_kind: &str,
+    input_ids: Option<&[usize]>,
+    max_samples_per_chunk: Option<usize>,
+) -> Result<BuiltBatch> {
     if batches.is_empty() {
         return Err(Error::InvalidMerge(
             "at least one batch is required".to_owned(),
@@ -453,17 +462,27 @@ pub fn merge_overlapping_batches(
         )?;
     }
 
-    let mut views = Vec::with_capacity(batches.len());
+    let mut views: Vec<BatchView<'_>> = Vec::with_capacity(batches.len());
+    let mut prev_input_id: Option<usize> = None;
     for (idx, batch) in batches.iter().enumerate() {
         if batch.num_rows() == 0 {
             continue;
         }
-        views.push(BatchView::try_new(
-            batch,
-            target_schema.as_ref(),
-            &hot_labels,
-            idx,
-        )?);
+        let view = BatchView::try_new(batch, target_schema.as_ref(), &hot_labels, idx)?;
+        if let Some(ids) = input_ids {
+            let cur_id = ids[idx];
+            if prev_input_id == Some(cur_id)
+                && views.last().is_some_and(|prev| {
+                    prev.cmp_row_key(prev.num_rows - 1, &view, 0) == Ordering::Greater
+                })
+            {
+                return Err(Error::InvalidMerge(format!(
+                    "{input_kind} {cur_id} is not in canonical sort order across chunk boundary"
+                )));
+            }
+            prev_input_id = Some(cur_id);
+        }
+        views.push(view);
     }
 
     if views.is_empty() {
@@ -710,17 +729,26 @@ pub async fn merge_overlapping_buffers(
     }
 
     let mut all_batches = Vec::with_capacity(buffers.len());
-    for (bytes, schema) in buffers {
+    let mut input_ids = Vec::with_capacity(buffers.len());
+    for (input_idx, (bytes, schema)) in buffers.iter().enumerate() {
         let file = open_vortex_buffer(session, bytes.clone())?;
         let batches = read_all_batches(&file, schema.as_ref()).await?;
         if batches.is_empty() {
             all_batches.push(RecordBatch::new_empty(Arc::clone(schema)));
+            input_ids.push(input_idx);
         } else {
+            let count = batches.len();
             all_batches.extend(batches);
+            input_ids.extend(std::iter::repeat_n(input_idx, count));
         }
     }
 
-    let built = merge_overlapping_batches(&all_batches, max_samples_per_chunk)?;
+    let built = merge_batches_with_groups(
+        &all_batches,
+        "buffer",
+        Some(&input_ids),
+        max_samples_per_chunk,
+    )?;
     write_vortex_bytes(session, &built, preset).await
 }
 
@@ -772,17 +800,26 @@ async fn load_and_merge_files<P: AsRef<Path>>(
     let schema_ref = Arc::new(schema.clone());
 
     let mut all_batches = Vec::with_capacity(inputs.len());
-    for path in inputs {
+    let mut input_ids = Vec::with_capacity(inputs.len());
+    for (input_idx, path) in inputs.iter().enumerate() {
         let file = open_vortex_file(session, path).await?;
         let batches = read_all_batches(&file, schema).await?;
         if batches.is_empty() {
             all_batches.push(RecordBatch::new_empty(Arc::clone(&schema_ref)));
+            input_ids.push(input_idx);
         } else {
+            let count = batches.len();
             all_batches.extend(batches);
+            input_ids.extend(std::iter::repeat_n(input_idx, count));
         }
     }
 
-    merge_overlapping_batches(&all_batches, max_samples_per_chunk)
+    merge_batches_with_groups(
+        &all_batches,
+        "file",
+        Some(&input_ids),
+        max_samples_per_chunk,
+    )
 }
 
 fn validate_max_samples(max_samples_per_chunk: Option<usize>) -> Result<()> {
