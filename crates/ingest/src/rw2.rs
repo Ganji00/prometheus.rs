@@ -20,7 +20,6 @@ use crate::decompress::{
     parse_content_encoding, parse_rw2_content_type,
 };
 use crate::error::IngestError;
-use crate::proto::write_v2;
 use crate::schema::{IngestBatch, IngestConfig, IngestStats};
 use crate::wire;
 
@@ -126,38 +125,8 @@ impl Rw2Config {
     }
 }
 
-/// Abstracts the reusable wire [`wire::SymbolArena`] and owned `write_v2::Request` symbols.
-trait SymbolTable {
-    fn len(&self) -> usize;
-    fn get_str(&self, idx: usize) -> &str;
-}
-
-impl SymbolTable for wire::SymbolArena {
-    #[inline]
-    fn len(&self) -> usize {
-        wire::SymbolArena::len(self)
-    }
-
-    #[inline]
-    fn get_str(&self, idx: usize) -> &str {
-        self.get(idx)
-    }
-}
-
-impl SymbolTable for [String] {
-    #[inline]
-    fn len(&self) -> usize {
-        <[String]>::len(self)
-    }
-
-    #[inline]
-    fn get_str(&self, idx: usize) -> &str {
-        self[idx].as_str()
-    }
-}
-
 /// Reusable scratch buffers kept separate from [`Decompressor`] so wire bytes can be scanned
-/// directly from the decompressed buffer without intermediate `prost` message allocations.
+/// directly from the decompressed buffer without intermediate per-series allocations.
 #[derive(Default)]
 struct Rw2Scratch {
     symbols: wire::SymbolArena,
@@ -290,99 +259,16 @@ impl Rw2Scratch {
             stats,
         })
     }
-
-    fn decode_request(
-        &mut self,
-        ingest: &IngestConfig,
-        req: &write_v2::Request,
-    ) -> Result<IngestBatch, IngestError> {
-        let symbols = req.symbols.as_slice();
-        if !symbols.is_empty() && !symbols[0].is_empty() {
-            return Err(IngestError::InvalidRequest(
-                "symbols[0] must be the empty string per RW 2.0 specification".to_owned(),
-            ));
-        }
-
-        self.sym_class.clear();
-        self.sym_class.resize(symbols.len(), SYM_UNCLASSIFIED);
-
-        let mut stats = IngestStats {
-            series: req.timeseries.len() as u64,
-            ..IngestStats::default()
-        };
-        let mut builder = ChunkBatchBuilder::new(ingest.schema().clone());
-
-        for (ts_idx, ts) in req.timeseries.iter().enumerate() {
-            // Mirror Go storage/remote/write_handler.go: every TimeSeries must carry at least one
-            // float sample or native histogram (exemplar-only series are rejected, while mixed
-            // samples + histograms are allowed).
-            if ts.samples.is_empty() && ts.histograms.is_empty() {
-                return Err(IngestError::InvalidRequest(format!(
-                    "timeseries[{ts_idx}] must contain at least one sample or histogram"
-                )));
-            }
-            stats.skipped_histograms += ts.histograms.len() as u64;
-            stats.skipped_exemplars += ts.exemplars.len() as u64;
-
-            let name_sym =
-                self.validate_and_prepare_labels(ts_idx, ingest, &ts.labels_refs, symbols)?;
-            validate_metadata_and_exemplars(ts_idx, ts, symbols.len())?;
-
-            if ts.samples.is_empty() {
-                continue;
-            }
-
-            let name = symbols[name_sym as usize].as_str();
-            builder.push_series(
-                name,
-                self.label_pairs.iter().map(|&(k_sym, v_sym)| {
-                    (
-                        symbols[k_sym as usize].as_str(),
-                        symbols[v_sym as usize].as_str(),
-                    )
-                }),
-                ts.samples.iter().map(|s| Sample::new(s.timestamp, s.value)),
-            )?;
-        }
-
-        let built = builder.finish()?;
-        // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
-        // identical timestamps within a series.
-        stats.written_samples = built.meta.sample_count;
-        Ok(IngestBatch {
-            batch: built.batch,
-            meta: built.meta,
-            stats,
-        })
-    }
-
-    fn validate_and_prepare_labels<S: SymbolTable + ?Sized>(
-        &mut self,
-        ts_idx: usize,
-        ingest: &IngestConfig,
-        labels_refs: &[u32],
-        symbols: &S,
-    ) -> Result<u32, IngestError> {
-        validate_and_prepare_labels_inner(
-            ts_idx,
-            ingest,
-            labels_refs,
-            symbols,
-            &mut self.sym_class,
-            &mut self.label_pairs,
-            &mut self.unsorted_keys,
-        )
-    }
 }
 
 /// Validates `labels_refs`, checks for duplicate label names and missing `__name__`,
 /// strips configured HA replica labels and empty values, and writes canonical
 /// `(key_sym, val_sym)` pairs (excluding `__name__`) into `label_pairs`.
-fn validate_and_prepare_labels_inner<S: SymbolTable + ?Sized>(
+fn validate_and_prepare_labels_inner(
     ts_idx: usize,
     ingest: &IngestConfig,
     labels_refs: &[u32],
-    symbols: &S,
+    symbols: &wire::SymbolArena,
     sym_class: &mut [u8],
     label_pairs: &mut Vec<(u32, u32)>,
     unsorted_keys: &mut Vec<u32>,
@@ -412,7 +298,7 @@ fn validate_and_prepare_labels_inner<S: SymbolTable + ?Sized>(
                 "timeseries[{ts_idx}] label symbol ref ({k_sym}, {v_sym}) out of bounds (symbols len {sym_len})"
             )));
         }
-        let key = symbols.get_str(k_idx);
+        let key = symbols.get(k_idx);
         let mut cls = sym_class[k_idx];
         if cls == SYM_UNCLASSIFIED {
             cls = if key.is_empty() {
@@ -452,7 +338,7 @@ fn validate_and_prepare_labels_inner<S: SymbolTable + ?Sized>(
         prev_raw_key = Some((k_sym, key));
 
         if cls == SYM_NAME {
-            if v_sym == 0 || symbols.get_str(v_idx).is_empty() {
+            if v_sym == 0 || symbols.get(v_idx).is_empty() {
                 return Err(IngestError::InvalidRequest(format!(
                     "timeseries[{ts_idx}] has empty {COL_NAME} value"
                 )));
@@ -461,7 +347,7 @@ fn validate_and_prepare_labels_inner<S: SymbolTable + ?Sized>(
             continue;
         }
 
-        if cls == SYM_NORMAL && v_sym != 0 && !symbols.get_str(v_idx).is_empty() {
+        if cls == SYM_NORMAL && v_sym != 0 && !symbols.get(v_idx).is_empty() {
             label_pairs.push((k_sym, v_sym));
         }
     }
@@ -471,14 +357,11 @@ fn validate_and_prepare_labels_inner<S: SymbolTable + ?Sized>(
     if !seen_all_sorted {
         unsorted_keys.clear();
         unsorted_keys.extend(pairs.iter().map(|&[k_sym, _]| k_sym));
-        unsorted_keys.sort_unstable_by(|&a, &b| {
-            symbols.get_str(a as usize).cmp(symbols.get_str(b as usize))
-        });
+        unsorted_keys
+            .sort_unstable_by(|&a, &b| symbols.get(a as usize).cmp(symbols.get(b as usize)));
         for win in unsorted_keys.windows(2) {
-            if win[0] == win[1]
-                || symbols.get_str(win[0] as usize) == symbols.get_str(win[1] as usize)
-            {
-                let dup = symbols.get_str(win[0] as usize);
+            if win[0] == win[1] || symbols.get(win[0] as usize) == symbols.get(win[1] as usize) {
+                let dup = symbols.get(win[0] as usize);
                 return Err(IngestError::InvalidRequest(format!(
                     "timeseries[{ts_idx}] contains duplicate label name {dup:?}"
                 )));
@@ -575,13 +458,6 @@ impl Rw2Decoder {
         self.scratch.reset();
         result
     }
-
-    /// Converts an already-decoded [`write_v2::Request`] directly into a canonical [`IngestBatch`].
-    pub fn decode_request(&mut self, req: &write_v2::Request) -> Result<IngestBatch, IngestError> {
-        let result = self.scratch.decode_request(&self.config.ingest, req);
-        self.scratch.reset();
-        result
-    }
 }
 
 fn validate_metadata_refs(
@@ -603,35 +479,6 @@ fn validate_metadata_refs(
     Ok(())
 }
 
-/// Validates symbol-table references in `metadata` and `exemplars` matching Go
-/// `storage/remote/write_handler.go`, even while metadata and exemplars are not yet materialized.
-fn validate_metadata_and_exemplars(
-    ts_idx: usize,
-    ts: &write_v2::TimeSeries,
-    sym_len: usize,
-) -> Result<(), IngestError> {
-    if let Some(meta) = &ts.metadata {
-        validate_metadata_refs(ts_idx, meta.help_ref, meta.unit_ref, sym_len)?;
-    }
-    for (ex_idx, ex) in ts.exemplars.iter().enumerate() {
-        let (pairs, rem) = ex.labels_refs.as_chunks::<2>();
-        if !rem.is_empty() {
-            return Err(IngestError::InvalidRequest(format!(
-                "timeseries[{ts_idx}] exemplar[{ex_idx}] has odd labels_refs length {}",
-                ex.labels_refs.len()
-            )));
-        }
-        for &[k_sym, v_sym] in pairs {
-            if (k_sym as usize) >= sym_len || (v_sym as usize) >= sym_len {
-                return Err(IngestError::InvalidRequest(format!(
-                    "timeseries[{ts_idx}] exemplar[{ex_idx}] symbol ref ({k_sym}, {v_sym}) out of bounds (symbols len {sym_len})"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -642,13 +489,140 @@ mod tests {
     use parquet_variant::Variant;
     use parquet_variant_compute::VariantArray;
     use prometheus_schema::{STALE_NAN, hot_variant_schema, is_stale_nan, validate_schema};
-    use prost::Message;
 
     use super::*;
     use crate::decompress::RW2_CONTENT_TYPE;
 
-    fn make_req(symbols: &[&str], timeseries: Vec<write_v2::TimeSeries>) -> write_v2::Request {
-        write_v2::Request {
+    #[derive(Default)]
+    struct TestSample {
+        value: f64,
+        timestamp: i64,
+        start_timestamp: i64,
+    }
+
+    #[derive(Default)]
+    struct TestExemplar {
+        labels_refs: Vec<u32>,
+        value: f64,
+        timestamp: i64,
+    }
+
+    #[derive(Default)]
+    struct TestMetadata {
+        r#type: i32,
+        help_ref: u32,
+        unit_ref: u32,
+    }
+
+    #[derive(Default)]
+    struct TestHistogram {
+        raw: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct TestTimeSeries {
+        labels_refs: Vec<u32>,
+        samples: Vec<TestSample>,
+        histograms: Vec<TestHistogram>,
+        exemplars: Vec<TestExemplar>,
+        metadata: Option<TestMetadata>,
+    }
+
+    struct TestRequest {
+        symbols: Vec<String>,
+        timeseries: Vec<TestTimeSeries>,
+    }
+
+    fn push_varint(buf: &mut Vec<u8>, mut val: u64) {
+        while val >= 0x80 {
+            buf.push((val as u8 & 0x7f) | 0x80);
+            val >>= 7;
+        }
+        buf.push(val as u8);
+    }
+
+    fn push_len_field(buf: &mut Vec<u8>, tag: u32, data: &[u8]) {
+        push_varint(buf, u64::from((tag << 3) | 2));
+        push_varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+
+    fn push_packed_u32(buf: &mut Vec<u8>, tag: u32, vals: &[u32]) {
+        if vals.is_empty() {
+            return;
+        }
+        let mut packed = Vec::new();
+        for &v in vals {
+            push_varint(&mut packed, u64::from(v));
+        }
+        push_len_field(buf, tag, &packed);
+    }
+
+    impl TestRequest {
+        fn encode_to_vec(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            for s in &self.symbols {
+                push_len_field(&mut out, 4, s.as_bytes());
+            }
+            for ts in &self.timeseries {
+                let mut ts_buf = Vec::new();
+                push_packed_u32(&mut ts_buf, 1, &ts.labels_refs);
+                for s in &ts.samples {
+                    let mut sb = Vec::new();
+                    if s.value.to_bits() != 0 {
+                        sb.push(0x09);
+                        sb.extend_from_slice(&s.value.to_le_bytes());
+                    }
+                    if s.timestamp != 0 {
+                        sb.push(0x10);
+                        push_varint(&mut sb, s.timestamp as u64);
+                    }
+                    if s.start_timestamp != 0 {
+                        sb.push(0x18);
+                        push_varint(&mut sb, s.start_timestamp as u64);
+                    }
+                    push_len_field(&mut ts_buf, 2, &sb);
+                }
+                for h in &ts.histograms {
+                    push_len_field(&mut ts_buf, 3, &h.raw);
+                }
+                for ex in &ts.exemplars {
+                    let mut eb = Vec::new();
+                    push_packed_u32(&mut eb, 1, &ex.labels_refs);
+                    if ex.value.to_bits() != 0 {
+                        eb.push(0x11);
+                        eb.extend_from_slice(&ex.value.to_le_bytes());
+                    }
+                    if ex.timestamp != 0 {
+                        eb.push(0x18);
+                        push_varint(&mut eb, ex.timestamp as u64);
+                    }
+                    push_len_field(&mut ts_buf, 4, &eb);
+                }
+                if let Some(m) = &ts.metadata {
+                    let mut mb = Vec::new();
+                    if m.r#type != 0 {
+                        mb.push(0x08);
+                        push_varint(&mut mb, m.r#type as u64);
+                    }
+                    if m.help_ref != 0 {
+                        mb.push(0x18);
+                        push_varint(&mut mb, u64::from(m.help_ref));
+                    }
+                    if m.unit_ref != 0 {
+                        mb.push(0x20);
+                        push_varint(&mut mb, u64::from(m.unit_ref));
+                    }
+                    push_len_field(&mut ts_buf, 5, &mb);
+                }
+                push_len_field(&mut out, 5, &ts_buf);
+            }
+            out
+        }
+    }
+
+    fn make_req(symbols: &[&str], timeseries: Vec<TestTimeSeries>) -> TestRequest {
+        TestRequest {
             symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
             timeseries,
         }
@@ -709,15 +683,15 @@ mod tests {
                 "b",
             ],
             vec![
-                write_v2::TimeSeries {
+                TestTimeSeries {
                     labels_refs: vec![1, 2, 3, 4, 5, 6, 7, 8],
                     samples: vec![
-                        write_v2::Sample {
+                        TestSample {
                             value: 10.0,
                             timestamp: 1_000,
                             start_timestamp: 0,
                         },
-                        write_v2::Sample {
+                        TestSample {
                             value: STALE_NAN,
                             timestamp: 2_000,
                             start_timestamp: 0,
@@ -725,10 +699,10 @@ mod tests {
                     ],
                     ..Default::default()
                 },
-                write_v2::TimeSeries {
+                TestTimeSeries {
                     // Unsorted labels + different HA replica -> must match series_id.
                     labels_refs: vec![7, 9, 5, 6, 3, 4, 1, 2],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 10.0,
                         timestamp: 1_000,
                         start_timestamp: 0,
@@ -800,7 +774,7 @@ mod tests {
         let bad_sym0 = make_req(&["not_empty"], vec![]);
         assert_eq!(
             decoder
-                .decode_request(&bad_sym0)
+                .decode_protobuf(&bad_sym0.encode_to_vec())
                 .unwrap_err()
                 .http_status_code(),
             400
@@ -809,9 +783,9 @@ mod tests {
         // Odd labels_refs
         let odd_refs = make_req(
             &["", "__name__", "up"],
-            vec![write_v2::TimeSeries {
+            vec![TestTimeSeries {
                 labels_refs: vec![1, 2, 1],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1,
                     start_timestamp: 0,
@@ -821,7 +795,7 @@ mod tests {
         );
         assert_eq!(
             decoder
-                .decode_request(&odd_refs)
+                .decode_protobuf(&odd_refs.encode_to_vec())
                 .unwrap_err()
                 .http_status_code(),
             400
@@ -830,9 +804,9 @@ mod tests {
         // Duplicate label names (even when unsorted)
         let dup_labels = make_req(
             &["", "__name__", "up", "job", "a", "b"],
-            vec![write_v2::TimeSeries {
+            vec![TestTimeSeries {
                 labels_refs: vec![3, 4, 1, 2, 3, 5],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1,
                     start_timestamp: 0,
@@ -842,7 +816,7 @@ mod tests {
         );
         assert_eq!(
             decoder
-                .decode_request(&dup_labels)
+                .decode_protobuf(&dup_labels.encode_to_vec())
                 .unwrap_err()
                 .http_status_code(),
             400
@@ -851,9 +825,9 @@ mod tests {
         // Missing __name__
         let no_name = make_req(
             &["", "job", "a"],
-            vec![write_v2::TimeSeries {
+            vec![TestTimeSeries {
                 labels_refs: vec![1, 2],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1,
                     start_timestamp: 0,
@@ -863,7 +837,7 @@ mod tests {
         );
         assert_eq!(
             decoder
-                .decode_request(&no_name)
+                .decode_protobuf(&no_name.encode_to_vec())
                 .unwrap_err()
                 .http_status_code(),
             400
@@ -871,13 +845,13 @@ mod tests {
 
         // Empty TimeSeries and exemplar-only TimeSeries are rejected per Go write_handler.go.
         for bad_ts in [
-            write_v2::TimeSeries {
+            TestTimeSeries {
                 labels_refs: vec![1, 2],
                 ..Default::default()
             },
-            write_v2::TimeSeries {
+            TestTimeSeries {
                 labels_refs: vec![1, 2],
-                exemplars: vec![write_v2::Exemplar {
+                exemplars: vec![TestExemplar {
                     labels_refs: vec![],
                     value: 1.0,
                     timestamp: 1,
@@ -887,7 +861,10 @@ mod tests {
         ] {
             let req = make_req(&["", "__name__", "up"], vec![bad_ts]);
             assert_eq!(
-                decoder.decode_request(&req).unwrap_err().http_status_code(),
+                decoder
+                    .decode_protobuf(&req.encode_to_vec())
+                    .unwrap_err()
+                    .http_status_code(),
                 400
             );
         }
@@ -895,73 +872,73 @@ mod tests {
         // Mixed samples and histograms on the same TimeSeries are accepted per Go write_handler.go.
         let mixed = make_req(
             &["", "__name__", "up"],
-            vec![write_v2::TimeSeries {
+            vec![TestTimeSeries {
                 labels_refs: vec![1, 2],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1,
                     start_timestamp: 0,
                 }],
-                histograms: vec![write_v2::Histogram::default()],
+                histograms: vec![TestHistogram::default()],
                 ..Default::default()
             }],
         );
-        let out = decoder.decode_request(&mixed).unwrap();
+        let out = decoder.decode_protobuf(&mixed.encode_to_vec()).unwrap();
         assert_eq!(out.stats.written_samples, 1);
         assert_eq!(out.stats.skipped_histograms, 1);
 
         // Out-of-bounds metadata refs and invalid exemplar labels_refs are rejected with 400.
         for bad_ts in [
-            write_v2::TimeSeries {
+            TestTimeSeries {
                 labels_refs: vec![1, 2],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1,
                     start_timestamp: 0,
                 }],
-                metadata: Some(write_v2::Metadata {
+                metadata: Some(TestMetadata {
                     r#type: 1,
                     help_ref: 99,
                     unit_ref: 0,
                 }),
                 ..Default::default()
             },
-            write_v2::TimeSeries {
+            TestTimeSeries {
                 labels_refs: vec![1, 2],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1,
                     start_timestamp: 0,
                 }],
-                metadata: Some(write_v2::Metadata {
+                metadata: Some(TestMetadata {
                     r#type: 1,
                     help_ref: 0,
                     unit_ref: 99,
                 }),
                 ..Default::default()
             },
-            write_v2::TimeSeries {
+            TestTimeSeries {
                 labels_refs: vec![1, 2],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1,
                     start_timestamp: 0,
                 }],
-                exemplars: vec![write_v2::Exemplar {
+                exemplars: vec![TestExemplar {
                     labels_refs: vec![1],
                     value: 1.0,
                     timestamp: 1,
                 }],
                 ..Default::default()
             },
-            write_v2::TimeSeries {
+            TestTimeSeries {
                 labels_refs: vec![1, 2],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1,
                     start_timestamp: 0,
                 }],
-                exemplars: vec![write_v2::Exemplar {
+                exemplars: vec![TestExemplar {
                     labels_refs: vec![1, 99],
                     value: 1.0,
                     timestamp: 1,
@@ -971,7 +948,10 @@ mod tests {
         ] {
             let req = make_req(&["", "__name__", "up"], vec![bad_ts]);
             assert_eq!(
-                decoder.decode_request(&req).unwrap_err().http_status_code(),
+                decoder
+                    .decode_protobuf(&req.encode_to_vec())
+                    .unwrap_err()
+                    .http_status_code(),
                 400
             );
         }
@@ -981,15 +961,15 @@ mod tests {
     fn written_samples_matches_deduplicated_sample_count() {
         let req = make_req(
             &["", "__name__", "up", "job", "api"],
-            vec![write_v2::TimeSeries {
+            vec![TestTimeSeries {
                 labels_refs: vec![1, 2, 3, 4],
                 samples: vec![
-                    write_v2::Sample {
+                    TestSample {
                         value: 1.0,
                         timestamp: 1_000,
                         start_timestamp: 0,
                     },
-                    write_v2::Sample {
+                    TestSample {
                         value: 2.0,
                         timestamp: 1_000,
                         start_timestamp: 0,
@@ -999,7 +979,7 @@ mod tests {
             }],
         );
         let mut decoder = Rw2Decoder::default();
-        let out = decoder.decode_request(&req).unwrap();
+        let out = decoder.decode_protobuf(&req.encode_to_vec()).unwrap();
         assert_eq!(out.stats.written_samples, 1);
         assert_eq!(out.meta.sample_count, 1);
         let samples = out.batch.column(5).as_list::<i32>();
@@ -1035,9 +1015,9 @@ mod tests {
         // Successful decode must also clear live scratch buffers before returning.
         let ok_req = make_req(
             &["", "__name__", "up"],
-            vec![write_v2::TimeSeries {
+            vec![TestTimeSeries {
                 labels_refs: vec![1, 2],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1_000,
                     start_timestamp: 0,
@@ -1137,9 +1117,9 @@ mod tests {
         // label sequences.
         let dup_distinct_sym = make_req(
             &["", "__name__", "up", "job", "a", "job", "b"],
-            vec![write_v2::TimeSeries {
+            vec![TestTimeSeries {
                 labels_refs: vec![1, 2, 3, 4, 5, 6],
-                samples: vec![write_v2::Sample {
+                samples: vec![TestSample {
                     value: 1.0,
                     timestamp: 1,
                     start_timestamp: 0,
@@ -1150,13 +1130,6 @@ mod tests {
         assert_eq!(
             decoder
                 .decode_protobuf(&dup_distinct_sym.encode_to_vec())
-                .unwrap_err()
-                .http_status_code(),
-            400
-        );
-        assert_eq!(
-            decoder
-                .decode_request(&dup_distinct_sym)
                 .unwrap_err()
                 .http_status_code(),
             400
@@ -1217,18 +1190,18 @@ mod tests {
         let req = make_req(
             &["", "__name__", "up", "replica", "ha-0", "ha-1"],
             vec![
-                write_v2::TimeSeries {
+                TestTimeSeries {
                     labels_refs: vec![1, 2, 3, 4],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1_000,
                         start_timestamp: 0,
                     }],
                     ..Default::default()
                 },
-                write_v2::TimeSeries {
+                TestTimeSeries {
                     labels_refs: vec![1, 2, 3, 5],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1_000,
                         start_timestamp: 0,
@@ -1238,7 +1211,7 @@ mod tests {
             ],
         );
         let mut decoder = Rw2Decoder::default();
-        let out = decoder.decode_request(&req).unwrap();
+        let out = decoder.decode_protobuf(&req.encode_to_vec()).unwrap();
         assert_eq!(out.batch.num_rows(), 2);
 
         let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
@@ -1314,28 +1287,28 @@ mod tests {
         // validates labels on histogram-only series.
         let hist_only = make_req(
             &["", "__name__", "rpc_duration_seconds"],
-            vec![write_v2::TimeSeries {
+            vec![TestTimeSeries {
                 labels_refs: vec![1, 2],
-                histograms: vec![write_v2::Histogram::default()],
+                histograms: vec![TestHistogram::default()],
                 ..Default::default()
             }],
         );
-        let hist_out = decoder.decode_request(&hist_only).unwrap();
+        let hist_out = decoder.decode_protobuf(&hist_only.encode_to_vec()).unwrap();
         assert_eq!(hist_out.batch.num_rows(), 0);
         assert_eq!(hist_out.stats.written_samples, 0);
         assert_eq!(hist_out.stats.skipped_histograms, 1);
 
         let bad_hist_labels = make_req(
             &["", "job", "api"],
-            vec![write_v2::TimeSeries {
+            vec![TestTimeSeries {
                 labels_refs: vec![1, 2],
-                histograms: vec![write_v2::Histogram::default()],
+                histograms: vec![TestHistogram::default()],
                 ..Default::default()
             }],
         );
         assert_eq!(
             decoder
-                .decode_request(&bad_hist_labels)
+                .decode_protobuf(&bad_hist_labels.encode_to_vec())
                 .unwrap_err()
                 .http_status_code(),
             400
@@ -1346,9 +1319,9 @@ mod tests {
         for bad_req in [
             make_req(
                 &["", "__name__", "up"],
-                vec![write_v2::TimeSeries {
+                vec![TestTimeSeries {
                     labels_refs: vec![99, 2],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1,
                         start_timestamp: 0,
@@ -1358,9 +1331,9 @@ mod tests {
             ),
             make_req(
                 &["", "__name__", "up"],
-                vec![write_v2::TimeSeries {
+                vec![TestTimeSeries {
                     labels_refs: vec![1, 99],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1,
                         start_timestamp: 0,
@@ -1370,9 +1343,9 @@ mod tests {
             ),
             make_req(
                 &["", "__name__", "up"],
-                vec![write_v2::TimeSeries {
+                vec![TestTimeSeries {
                     labels_refs: vec![0, 2, 1, 2],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1,
                         start_timestamp: 0,
@@ -1382,9 +1355,9 @@ mod tests {
             ),
             make_req(
                 &["", "__name__"],
-                vec![write_v2::TimeSeries {
+                vec![TestTimeSeries {
                     labels_refs: vec![1, 0],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1,
                         start_timestamp: 0,
@@ -1394,9 +1367,9 @@ mod tests {
             ),
             make_req(
                 &["", "__name__", "up", "job", "a", "b"],
-                vec![write_v2::TimeSeries {
+                vec![TestTimeSeries {
                     labels_refs: vec![1, 2, 3, 4, 3, 5],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1,
                         start_timestamp: 0,
@@ -1406,9 +1379,9 @@ mod tests {
             ),
             make_req(
                 &["", "__name__", "up", "replica", "a", "b"],
-                vec![write_v2::TimeSeries {
+                vec![TestTimeSeries {
                     labels_refs: vec![1, 2, 3, 4, 3, 5],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1,
                         start_timestamp: 0,
@@ -1418,9 +1391,9 @@ mod tests {
             ),
             make_req(
                 &["", "__name__", "up", "job", "a"],
-                vec![write_v2::TimeSeries {
+                vec![TestTimeSeries {
                     labels_refs: vec![1, 2, 3, 0, 3, 4],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1,
                         start_timestamp: 0,
@@ -1431,7 +1404,7 @@ mod tests {
         ] {
             assert_eq!(
                 decoder
-                    .decode_request(&bad_req)
+                    .decode_protobuf(&bad_req.encode_to_vec())
                     .unwrap_err()
                     .http_status_code(),
                 400
@@ -1490,18 +1463,18 @@ mod tests {
         let partial_bad = make_req(
             &["", "__name__", "up", "job", "api"],
             vec![
-                write_v2::TimeSeries {
+                TestTimeSeries {
                     labels_refs: vec![1, 2, 3, 4],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 100,
                         start_timestamp: 0,
                     }],
                     ..Default::default()
                 },
-                write_v2::TimeSeries {
+                TestTimeSeries {
                     labels_refs: vec![3, 4], // missing __name__
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 2.0,
                         timestamp: 200,
                         start_timestamp: 0,
@@ -1512,7 +1485,7 @@ mod tests {
         );
         assert_eq!(
             decoder
-                .decode_request(&partial_bad)
+                .decode_protobuf(&partial_bad.encode_to_vec())
                 .unwrap_err()
                 .http_status_code(),
             400
@@ -1522,18 +1495,18 @@ mod tests {
         let valid_req = make_req(
             &["", "__name__", "up", "job", "api", "empty_lbl"],
             vec![
-                write_v2::TimeSeries {
+                TestTimeSeries {
                     labels_refs: vec![1, 2, 3, 4, 5, 0],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 2.0,
                         timestamp: 2_000,
                         start_timestamp: 0,
                     }],
                     ..Default::default()
                 },
-                write_v2::TimeSeries {
+                TestTimeSeries {
                     labels_refs: vec![1, 2, 3, 4],
-                    samples: vec![write_v2::Sample {
+                    samples: vec![TestSample {
                         value: 1.0,
                         timestamp: 1_000,
                         start_timestamp: 0,

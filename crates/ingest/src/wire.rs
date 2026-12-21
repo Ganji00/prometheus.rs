@@ -13,8 +13,9 @@
 
 //! Zero-copy Protobuf 3 wire parser for Prometheus Remote Write 2.0 (`io.prometheus.write.v2`).
 //!
-//! Decodes wire bytes directly into borrowed symbol slices and reusable scratch buffers so steady-state
-//! decoding avoids per-symbol `String` and per-series `Vec` allocations.
+//! Decodes wire bytes matching the vendored `proto/io/prometheus/write/v2/types.proto` schema
+//! directly into reusable scratch buffers so steady-state decoding avoids per-symbol `String` and
+//! per-series `Vec` allocations without requiring `prost` or build-time protobuf codegen.
 
 use prometheus_schema::Sample;
 

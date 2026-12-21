@@ -13,14 +13,9 @@ workspace = true
 [dependencies]
 arrow-array.workspace = true
 prometheus-schema.workspace = true
-prost.workspace = true
 ruzstd.workspace = true
 snap.workspace = true
 thiserror.workspace = true
-
-[build-dependencies]
-prost-build.workspace = true
-protox.workspace = true
 
 [dev-dependencies]
 benchfmt.workspace = true

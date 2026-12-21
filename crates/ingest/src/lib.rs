@@ -18,7 +18,6 @@
 
 mod decompress;
 mod error;
-pub mod proto;
 mod rw2;
 mod schema;
 mod wire;
