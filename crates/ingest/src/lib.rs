@@ -23,8 +23,8 @@ mod schema;
 mod wire;
 
 pub use decompress::{
-    Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, RW2_ACCEPT_ENCODING,
-    RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,
+    Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, RW2_ACCEPT,
+    RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,
 };
 pub use error::IngestError;
 pub use prometheus_schema::{FileMeta, SchemaConfig};

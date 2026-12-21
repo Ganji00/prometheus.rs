@@ -19,8 +19,11 @@ use crate::error::IngestError;
 
 /// Canonical `Content-Type` header value for Prometheus Remote Write 2.0 requests.
 pub const RW2_CONTENT_TYPE: &str = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
+/// `Accept` header value advertised on 415 responses for unsupported `Content-Type`, matching
+/// Go `client_golang/exp/api/remote`.
+pub const RW2_ACCEPT: &str = "application/x-protobuf;proto=io.prometheus.write.v2.Request, application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=none, application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=stateless, application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=stateless-st";
 /// `Accept-Encoding` header value advertised on 415 responses for unsupported `Content-Encoding`
-/// (unsupported `Content-Type` 415 responses advertise `Accept` instead per RW 2.0).
+/// (unsupported `Content-Type` 415 responses advertise [`RW2_ACCEPT`] instead per RW 2.0).
 pub const RW2_ACCEPT_ENCODING: &str = "snappy, zstd";
 /// Default upper bound for compressed and decompressed Remote Write 2.0 request bodies (32 MiB),
 /// matching Go Prometheus `maxDecodedSize`.
@@ -592,6 +595,14 @@ mod tests {
             assert!(
                 parse_rw2_content_type(valid).is_ok(),
                 "expected ok: {valid}"
+            );
+        }
+        let accept_types: Vec<&str> = RW2_ACCEPT.split(',').map(str::trim).collect();
+        assert_eq!(accept_types.len(), 4);
+        for media_type in accept_types {
+            assert!(
+                parse_rw2_content_type(media_type).is_ok(),
+                "RW2_ACCEPT entry must be accepted: {media_type}"
             );
         }
 
