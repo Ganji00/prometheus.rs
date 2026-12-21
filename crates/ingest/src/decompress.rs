@@ -13,7 +13,6 @@
 
 //! HTTP framing validation and bounded decompression for Remote Write 2.0 payloads.
 
-use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
 use crate::error::IngestError;
@@ -24,10 +23,10 @@ pub const RW2_CONTENT_TYPE: &str = "application/x-protobuf;proto=io.prometheus.w
 /// (unsupported `Content-Type` 415 responses advertise `Accept` instead per RW 2.0).
 pub const RW2_ACCEPT_ENCODING: &str = "snappy, zstd";
 /// Default upper bound for compressed and decompressed Remote Write 2.0 request bodies (32 MiB),
-/// matching Go Prometheus `maxRemoteWriteDecodedSize`.
+/// matching Go Prometheus `maxDecodedSize`.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Default upper bound for zstd decoder window allocations (8 MiB), matching Go Prometheus
-/// `rwZstdMaxWindowSize` per RFC 8878 / RFC 9659.
+/// `zstdMaxWindowSize` per RFC 8878 / RFC 9659.
 pub const DEFAULT_MAX_ZSTD_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 /// Strict upper bound on raw Snappy block expansion (`Copy-2` emits at most 64 bytes per 3 input
 /// bytes, so no valid Snappy stream can exceed 22x its compressed length).
@@ -156,6 +155,158 @@ where
     }
 }
 
+/// Parsed Zstandard frame header fields (RFC 8878 §3.1.1.1) used to enforce limits before
+/// `ruzstd::FrameDecoder::init()` allocates or reserves a RingBuffer.
+#[derive(Clone, Copy, Debug)]
+enum ZstdFrameStart {
+    Skippable {
+        total_len: usize,
+    },
+    Data {
+        window_size: u64,
+        fcs: Option<u64>,
+        dict_id: u32,
+        reserved_bit: bool,
+    },
+}
+
+const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+const ZSTD_SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0;
+const ZSTD_SKIPPABLE_MAGIC_BASE: u32 = 0x184D_2A50;
+
+fn peek_zstd_frame_header(input: &[u8]) -> Result<ZstdFrameStart, IngestError> {
+    let Some((magic_bytes, rest)) = input.split_first_chunk::<4>() else {
+        return Err(IngestError::Decompress(
+            "zstd header: truncated frame magic".to_owned(),
+        ));
+    };
+    let magic = u32::from_le_bytes(*magic_bytes);
+    if (magic & ZSTD_SKIPPABLE_MAGIC_MASK) == ZSTD_SKIPPABLE_MAGIC_BASE {
+        let Some((len_bytes, payload)) = rest.split_first_chunk::<4>() else {
+            return Err(IngestError::Decompress(
+                "truncated zstd skippable frame".to_owned(),
+            ));
+        };
+        let skip = usize::try_from(u32::from_le_bytes(*len_bytes))
+            .map_err(|_| IngestError::Decompress("truncated zstd skippable frame".to_owned()))?;
+        if payload.len() < skip {
+            return Err(IngestError::Decompress(
+                "truncated zstd skippable frame".to_owned(),
+            ));
+        }
+        return Ok(ZstdFrameStart::Skippable {
+            total_len: 8 + skip,
+        });
+    }
+    if magic != ZSTD_MAGIC {
+        return Err(IngestError::Decompress(format!(
+            "zstd header: invalid magic 0x{magic:08x}"
+        )));
+    }
+
+    let Some((&fhd, mut tail)) = rest.split_first() else {
+        return Err(IngestError::Decompress(
+            "zstd header: missing frame header descriptor".to_owned(),
+        ));
+    };
+    let fcs_flag = fhd >> 6;
+    let single_segment = (fhd & 0x20) != 0;
+    let reserved_bit = (fhd & 0x08) != 0;
+    let dict_id_flag = fhd & 0x03;
+
+    let mut window_size = if single_segment {
+        0u64
+    } else {
+        let Some((&wd, next)) = tail.split_first() else {
+            return Err(IngestError::Decompress(
+                "zstd header: missing window descriptor".to_owned(),
+            ));
+        };
+        tail = next;
+        let window_log = 10 + u32::from(wd >> 3);
+        let window_base = 1u64 << window_log;
+        window_base + (window_base / 8) * u64::from(wd & 0x07)
+    };
+
+    let dict_id = match dict_id_flag {
+        0 => 0u32,
+        1 => {
+            let Some((&b, next)) = tail.split_first() else {
+                return Err(IngestError::Decompress(
+                    "zstd header: truncated dictionary id".to_owned(),
+                ));
+            };
+            tail = next;
+            u32::from(b)
+        }
+        2 => {
+            let Some((chunk, next)) = tail.split_first_chunk::<2>() else {
+                return Err(IngestError::Decompress(
+                    "zstd header: truncated dictionary id".to_owned(),
+                ));
+            };
+            tail = next;
+            u32::from(u16::from_le_bytes(*chunk))
+        }
+        _ => {
+            let Some((chunk, next)) = tail.split_first_chunk::<4>() else {
+                return Err(IngestError::Decompress(
+                    "zstd header: truncated dictionary id".to_owned(),
+                ));
+            };
+            tail = next;
+            u32::from_le_bytes(*chunk)
+        }
+    };
+
+    let fcs = match (fcs_flag, single_segment) {
+        (0, false) => None,
+        (0, true) => {
+            let Some((&b, _)) = tail.split_first() else {
+                return Err(IngestError::Decompress(
+                    "zstd header: truncated frame content size".to_owned(),
+                ));
+            };
+            Some(u64::from(b))
+        }
+        (1, _) => {
+            let Some((chunk, _)) = tail.split_first_chunk::<2>() else {
+                return Err(IngestError::Decompress(
+                    "zstd header: truncated frame content size".to_owned(),
+                ));
+            };
+            Some(u64::from(u16::from_le_bytes(*chunk)) + 256)
+        }
+        (2, _) => {
+            let Some((chunk, _)) = tail.split_first_chunk::<4>() else {
+                return Err(IngestError::Decompress(
+                    "zstd header: truncated frame content size".to_owned(),
+                ));
+            };
+            Some(u64::from(u32::from_le_bytes(*chunk)))
+        }
+        _ => {
+            let Some((chunk, _)) = tail.split_first_chunk::<8>() else {
+                return Err(IngestError::Decompress(
+                    "zstd header: truncated frame content size".to_owned(),
+                ));
+            };
+            Some(u64::from_le_bytes(*chunk))
+        }
+    };
+
+    if single_segment {
+        window_size = fcs.unwrap_or(0);
+    }
+
+    Ok(ZstdFrameStart::Data {
+        window_size,
+        fcs,
+        dict_id,
+        reserved_bit,
+    })
+}
+
 /// Reusable bounded decompressor for Snappy and Zstandard Remote Write payloads.
 ///
 /// Retains the output scratch buffer and `ruzstd` frame state across calls so steady-state
@@ -163,6 +314,9 @@ where
 pub(crate) struct Decompressor {
     snap: snap::raw::Decoder,
     zstd: FrameDecoder,
+    /// Tracks whether the active `FrameDecoder` decoded a frame with a window larger than
+    /// `MAX_RETAINED_BUF_BYTES` so `trim_buffers` releases its RingBuffer even on small outputs.
+    zstd_oversized: bool,
     buf: Vec<u8>,
 }
 
@@ -178,6 +332,7 @@ impl Decompressor {
         Self {
             snap: snap::raw::Decoder::new(),
             zstd: FrameDecoder::new(),
+            zstd_oversized: false,
             buf: Vec::new(),
         }
     }
@@ -188,8 +343,11 @@ impl Decompressor {
         self.buf.clear();
         if oversized {
             self.buf.shrink_to(MAX_RETAINED_BUF_BYTES);
+        }
+        if oversized || self.zstd_oversized {
             // Release any multi-MiB RingBuffer retained by ruzstd after an oversized frame.
             self.zstd = FrameDecoder::new();
+            self.zstd_oversized = false;
         }
     }
 
@@ -211,10 +369,10 @@ impl Decompressor {
             max_zstd_window_bytes,
         );
         if res.is_err() {
-            self.trim_buffers();
             if encoding == Compression::Zstd {
-                self.zstd = FrameDecoder::new();
+                self.zstd_oversized = true;
             }
+            self.trim_buffers();
         }
         res.map(|()| self.buf.as_slice())
     }
@@ -269,35 +427,60 @@ impl Decompressor {
                 let mut cursor = compressed;
                 // Support both single-frame and concatenated multi-frame zstd streams.
                 while !cursor.is_empty() {
-                    match self.zstd.init(&mut cursor) {
-                        Ok(()) => {}
-                        Err(FrameDecoderError::ReadFrameHeaderError(
-                            ReadFrameHeaderError::SkipFrame { length, .. },
-                        )) => {
-                            // Per RFC 8878 §3.1.2, decoders must skip skippable frames.
-                            let skip = usize::try_from(length).map_err(|_| {
-                                IngestError::Decompress("truncated zstd skippable frame".to_owned())
-                            })?;
-                            cursor = cursor.get(skip..).ok_or_else(|| {
-                                IngestError::Decompress("truncated zstd skippable frame".to_owned())
-                            })?;
-                            continue;
-                        }
-                        Err(e) => {
-                            return Err(IngestError::Decompress(format!("zstd header: {e}")));
-                        }
-                    }
+                    let (frame_window_size, declared_fcs, _reserved_bit) =
+                        match peek_zstd_frame_header(cursor)? {
+                            ZstdFrameStart::Skippable { total_len } => {
+                                // Per RFC 8878 §3.1.2, decoders must skip skippable frames.
+                                cursor = &cursor[total_len..];
+                                continue;
+                            }
+                            ZstdFrameStart::Data {
+                                window_size,
+                                fcs,
+                                dict_id,
+                                reserved_bit,
+                            } => {
+                                if dict_id != 0 {
+                                    return Err(IngestError::Decompress(format!(
+                                        "zstd header: unsupported dictionary id {dict_id}"
+                                    )));
+                                }
+                                if window_size > max_zstd_window_bytes {
+                                    return Err(IngestError::Decompress(format!(
+                                        "zstd header: window size {window_size} exceeds limit {max_zstd_window_bytes}"
+                                    )));
+                                }
+                                (window_size, fcs, reserved_bit)
+                            }
+                        };
 
                     let remaining_bytes = max_decoded_bytes.saturating_sub(self.buf.len());
-                    let declared_size = self.zstd.content_size();
                     // Reject frames whose declared Frame_Content_Size exceeds the remaining
-                    // budget before decoding any blocks.
-                    if declared_size > remaining_bytes as u64 {
+                    // budget before initializing ruzstd or allocating a window RingBuffer.
+                    if let Some(declared_size) = declared_fcs
+                        && declared_size > remaining_bytes as u64
+                    {
                         return Err(IngestError::PayloadTooLarge {
                             limit: max_decoded_bytes,
                         });
                     }
-                    if declared_size > 0 {
+
+                    // ruzstd's FrameDecoderState::reset eagerly reserves the full window_size on
+                    // reused decoders, whereas FrameDecoder::new grows lazily on actual bytes.
+                    // Reset before init for windows above MAX_RETAINED_BUF_BYTES to avoid 8 MiB
+                    // amplification on small payloads and ensure trim_buffers drops it afterwards.
+                    if frame_window_size > MAX_RETAINED_BUF_BYTES as u64 {
+                        self.zstd = FrameDecoder::new();
+                        self.zstd.set_max_window_size(max_zstd_window_bytes);
+                        self.zstd_oversized = true;
+                    }
+                    self.zstd
+                        .init(&mut cursor)
+                        .map_err(|e| IngestError::Decompress(format!("zstd header: {e}")))?;
+
+                    if let Some(declared_size) = declared_fcs
+                        && declared_size > 0
+                    {
                         // Cap speculative reserve so a tiny forged FCS cannot preallocate 32 MiB
                         // before block decoding detects truncation.
                         let reserve = (declared_size as usize)
@@ -658,5 +841,54 @@ mod tests {
             .unwrap(),
             payload
         );
+    }
+
+    #[test]
+    fn zstd_preparses_header_rejects_dict_and_releases_oversized_window() {
+        let mut dec = Decompressor::new();
+
+        // Dictionary_ID = 42 must fail cleanly with 400 before initializing ruzstd.
+        let dict_frame = [
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x01, // FHD: Dict_ID_Flag = 1 (1-byte dict ID), no FCS
+            0x00, // Window_Descriptor: 1 KiB
+            0x2a, // Dict ID = 42
+        ];
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &dict_frame,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert!(matches!(err, IngestError::Decompress(_)), "got: {err}");
+        assert!(err.to_string().contains("dictionary"), "got: {err}");
+
+        // Valid tiny payload declaring an 8 MiB window (Window_Descriptor = (13 << 3) = 0x68).
+        // Must decode cleanly, mark zstd_oversized, and reset on trim_buffers() even though
+        // self.buf stayed well below MAX_RETAINED_BUF_BYTES.
+        let mut big_win_frame = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x00, // FHD: Single_Segment=0, no FCS
+            0x68, // Window_Descriptor: 1 << (10 + 13) = 8 MiB
+            0x29, 0x00, 0x00, // Last raw block of length 5: (5 << 3) | 1
+        ];
+        big_win_frame.extend_from_slice(b"hello");
+        assert_eq!(
+            dec.decompress(
+                Compression::Zstd,
+                &big_win_frame,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap(),
+            b"hello"
+        );
+        assert!(dec.zstd_oversized);
+        dec.trim_buffers();
+        assert!(!dec.zstd_oversized);
     }
 }
