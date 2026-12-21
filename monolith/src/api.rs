@@ -70,7 +70,7 @@ impl IntoResponse for ApiResponse {
 pub struct QueryParams {
     /// The PromQL expression; missing is the same as empty.
     pub query: Option<String>,
-    /// The evaluation time as float seconds or RFC 3339; missing means now.
+    /// The evaluation time as float seconds or RFC 3339; missing or empty means now.
     pub time: Option<String>,
 }
 
@@ -141,13 +141,17 @@ fn now_ms() -> i64 {
 }
 
 /// Run an instant query and render the API response. `now_ms` is the
-/// evaluation time when `params.time` is missing.
+/// evaluation time when `params.time` is missing or empty.
 pub async fn instant_query(state: &AppState, params: &QueryParams, now_ms: i64) -> ApiResponse {
     let at_ms = match params.time.as_deref() {
-        None => now_ms,
+        None | Some("") => now_ms,
         Some(s) => match parse_time(s) {
             Ok(t) => t,
-            Err(e) => return bad_data(&format!("invalid parameter \"time\": {e}")),
+            Err(e) => {
+                return bad_data(&format!(
+                    "invalid parameter \"time\": invalid time value for 'time': {e}"
+                ));
+            }
         },
     };
     let query = params.query.as_deref().unwrap_or("");
@@ -179,7 +183,9 @@ fn engine_error(e: &EngineError) -> ApiResponse {
         EngineError::Parse(_) | EngineError::Regex { .. } => {
             bad_data(&format!("invalid parameter \"query\": {e}"))
         }
-        EngineError::Query(_) | EngineError::Unsupported(_) => error(
+        // Match `is_user_error()` before the 500 fallback because `EngineError`
+        // is `#[non_exhaustive]` and future bad-query variants belong in 422.
+        e if matches!(e, EngineError::Unsupported(_)) || e.is_user_error() => error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "execution",
             &e.to_string(),
@@ -295,15 +301,17 @@ fn render_result(result: &InstantResult, at_ms: i64) -> Result<String, promql_en
 }
 
 /// `{"name":"value",…}` in the series' label order, which is sorted by name.
+/// Go's `marshalLabelsJSON` uses jsoniter's `stream.WriteString`, which does
+/// not HTML-escape `<`, `>`, or `&`.
 fn write_labels(out: &mut String, s: &Series) {
     out.push('{');
     for (i, (name, value)) in s.labels().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        write_string(out, name);
+        escape(out, name, false, false);
         out.push(':');
-        write_string(out, value);
+        escape(out, value, false, false);
     }
     out.push('}');
 }
@@ -375,20 +383,20 @@ pub fn write_seconds(out: &mut String, t_ms: i64) {
 }
 
 /// A JSON string as jsoniter's standard-library-compatible mode writes it,
-/// which Go uses for labels and errors: HTML-sensitive characters, control
-/// characters and the JavaScript line separators are escaped.
+/// which Go uses for errors: HTML-sensitive characters, control characters
+/// and the JavaScript line separators are escaped.
 pub fn write_string(out: &mut String, s: &str) {
-    escape(out, s, false);
+    escape(out, s, false, true);
 }
 
 /// A JSON string as Go's `encoding/json` writes it, which Go uses for a
 /// string result. It differs from [`write_string`] only in writing `\b`
 /// and `\f` as short escapes.
 pub fn write_std_string(out: &mut String, s: &str) {
-    escape(out, s, true);
+    escape(out, s, true, true);
 }
 
-fn escape(out: &mut String, s: &str, short_b_f: bool) {
+fn escape(out: &mut String, s: &str, short_b_f: bool, escape_html: bool) {
     use std::fmt::Write;
     out.push('"');
     for c in s.chars() {
@@ -400,7 +408,10 @@ fn escape(out: &mut String, s: &str, short_b_f: bool) {
             '\t' => out.push_str("\\t"),
             '\u{8}' if short_b_f => out.push_str("\\b"),
             '\u{c}' if short_b_f => out.push_str("\\f"),
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
+            '<' | '>' | '&' if escape_html => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            '\u{2028}' | '\u{2029}' => {
                 let _ = write!(out, "\\u{:04x}", u32::from(c));
             }
             c if u32::from(c) < 0x20 => {
@@ -476,6 +487,26 @@ mod tests {
         let mut std = String::new();
         write_std_string(&mut std, "\u{8}\u{c}<\u{1}");
         assert_eq!(std, r#""\b\f\u003c\u0001""#);
+    }
+
+    #[test]
+    fn labels_match_jsoniter_write_string_without_html_escaping() {
+        let s = Series::new(
+            &[
+                ("__name__", "up"),
+                ("expr", "a < b && c > d"),
+                ("sep", "x\u{2028}y"),
+            ],
+            vec![0],
+            vec![1.0],
+        )
+        .unwrap();
+        let mut out = String::new();
+        write_labels(&mut out, &s);
+        assert_eq!(
+            out,
+            r#"{"__name__":"up","expr":"a < b && c > d","sep":"x\u2028y"}"#
+        );
     }
 
     #[test]

@@ -2,10 +2,11 @@
 //! `/api/v1/query` end to end through the axum router, over the demo data.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use prometheus_monolith::api::{self, AppState};
+use prometheus_monolith::api::{self, AppState, QueryParams};
 use prometheus_monolith::fake::FakeSource;
 use tower::ServiceExt;
 
@@ -131,12 +132,59 @@ async fn rfc3339_time() {
     assert!(body.contains(r#""value":[1700000100,"1"]"#), "{body}");
 }
 
+fn now_ms() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn extract_prometheus_up_timestamp_ms(body: &str) -> i64 {
+    let rest = body
+        .split_once(r#""job":"prometheus"},"value":["#)
+        .map(|(_, r)| r)
+        .unwrap_or_else(|| panic!("unexpected body {body}"));
+    let ts = rest
+        .split_once(',')
+        .map(|(t, _)| t)
+        .unwrap_or_else(|| panic!("missing timestamp in {body}"));
+    api::parse_time(ts).unwrap_or_else(|e| panic!("invalid timestamp {ts:?}: {e}"))
+}
+
 #[tokio::test]
-async fn missing_time_means_now() {
-    let uri = "/api/v1/query?query=up";
-    let (status, body) = send(Request::get(uri).body(Body::empty()).unwrap()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(body.contains(r#""job":"prometheus"},"value":["#), "{body}");
+async fn missing_or_empty_time_means_now() {
+    for uri in ["/api/v1/query?query=up", "/api/v1/query?query=up&time="] {
+        let before = now_ms();
+        let (status, body) = send(Request::get(uri).body(Body::empty()).unwrap()).await;
+        let after = now_ms();
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        let ts = extract_prometheus_up_timestamp_ms(&body);
+        assert!(
+            (before..=after).contains(&ts),
+            "{uri}: timestamp {ts} outside [{before}, {after}]"
+        );
+    }
+
+    let state = AppState::new(Arc::new(FakeSource::default()));
+    for time in [None, Some(String::new())] {
+        let resp = api::instant_query(
+            &state,
+            &QueryParams {
+                query: Some("up".to_owned()),
+                time,
+            },
+            1_700_000_100_000,
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(
+            extract_prometheus_up_timestamp_ms(&resp.body),
+            1_700_000_100_000
+        );
+    }
 }
 
 #[tokio::test]
@@ -161,13 +209,57 @@ async fn post_form() {
 
 #[tokio::test]
 async fn parse_error_is_bad_data() {
-    let (status, body) = get("up{", T).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        body.starts_with(
-            r#"{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": "#
-        ),
-        "{body}"
+    for uri in [
+        format!("/api/v1/query?query=up%7B&time={T}"),
+        format!("/api/v1/query?query=&time={T}"),
+        format!("/api/v1/query?time={T}"),
+    ] {
+        let (status, body) = send(Request::get(&uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert!(
+            body.starts_with(
+                r#"{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": "#
+            ),
+            "{uri}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_regex_is_bad_data_even_over_wide_range() {
+    for query in [r#"up{job=~"["}"#, r#"up{job=~"["}[1y]"#] {
+        let (status, body) = get(query, T).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(
+            body.starts_with(
+                r#"{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": "#
+            ),
+            "{query}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn execution_errors_return_unprocessable_entity() {
+    for query in ["rate(up)", "up[5m:1m]", "up[1y]"] {
+        let (status, body) = get(query, T).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+        assert!(
+            body.starts_with(r#"{"status":"error","errorType":"execution","error":"#),
+            "{query}: {body}"
+        );
+        assert!(
+            !body.contains("datafusion:"),
+            "{query}: leaked internal prefix: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unmatched_wide_range_skips_sample_limit() {
+    assert_eq!(
+        get("does_not_exist[1y]", T).await,
+        (StatusCode::OK, success("matrix", "[]"))
     );
 }
 
@@ -177,7 +269,7 @@ async fn bad_time_is_bad_data() {
         get("up", "yesterday").await,
         (
             StatusCode::BAD_REQUEST,
-            r#"{"status":"error","errorType":"bad_data","error":"invalid parameter \"time\": cannot parse \"yesterday\" to a valid timestamp"}"#
+            r#"{"status":"error","errorType":"bad_data","error":"invalid parameter \"time\": invalid time value for 'time': cannot parse \"yesterday\" to a valid timestamp"}"#
                 .to_owned()
         )
     );

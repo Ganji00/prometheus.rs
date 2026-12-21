@@ -2,10 +2,11 @@
 //! A fake in-memory store that makes up its samples on demand.
 //!
 //! [`FakeSource`] holds a fixed set of series, each described by a function
-//! of time instead of stored samples. Every `select` generates the samples
-//! that fall in the requested range on a fixed scrape grid and hands them to
-//! promql-rs's [`MemorySeriesSource`], which already satisfies the
-//! series-source contract (matcher filtering, stable IDs, blocks).
+//! of time instead of stored samples. Every `select` filters the series by
+//! the query's matchers up front, generates the samples that fall in the
+//! requested range on a fixed scrape grid, and hands them to promql-rs's
+//! [`MemorySeriesSource`], which already satisfies the series-source
+//! contract (stable IDs, blocks).
 //!
 //! Generating per `select` means a query at any evaluation time, including
 //! "now", finds data, and the same query always returns the same values.
@@ -18,7 +19,9 @@ use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::physical_plan::ExecutionPlan;
-use promql_engine::{MemorySeriesSource, SelectHints, Series, SeriesSource};
+use promql_engine::{
+    CompiledMatcher, EngineError, MemorySeriesSource, SelectHints, Series, SeriesSource,
+};
 use promql_parser::ast::LabelMatcher;
 
 /// Spacing of generated samples, like a 15s scrape interval.
@@ -91,6 +94,18 @@ impl FakeSeries {
             shape,
         }
     }
+
+    fn matches(&self, matchers: &[(&str, CompiledMatcher)]) -> bool {
+        matchers.iter().all(|(name, matcher)| {
+            // Absent labels compare as "" per PromQL matcher semantics.
+            let value = self
+                .labels
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or("", |(_, v)| v.as_str());
+            matcher.matches(value)
+        })
+    }
 }
 
 /// A [`SeriesSource`] over [`FakeSeries`], sampled on a fixed grid.
@@ -132,29 +147,49 @@ impl FakeSource {
         let first = if offset == 0 {
             start_ms
         } else {
-            start_ms.saturating_add(self.interval_ms - offset)
+            let Some(first) = start_ms.checked_add(self.interval_ms - offset) else {
+                return Ok(Vec::new());
+            };
+            first
         };
         if first > end_ms {
             return Ok(Vec::new());
         }
-        let count = (end_ms - first) / self.interval_ms + 1;
-        if count > MAX_SAMPLES_PER_SERIES {
-            return Err(DataFusionError::Execution(format!(
+        let interval = i128::from(self.interval_ms);
+        let count = (i128::from(end_ms) - i128::from(first)) / interval + 1;
+        if count > i128::from(MAX_SAMPLES_PER_SERIES) {
+            return Err(engine_err(EngineError::Query(format!(
                 "fake store: selecting {count} samples per series exceeds the limit of {MAX_SAMPLES_PER_SERIES}"
-            )));
+            ))));
         }
-        Ok((0..count).map(|i| first + i * self.interval_ms).collect())
+        Ok((0..count)
+            .map(|i| (i128::from(first) + i * interval) as i64)
+            .collect())
     }
 
-    /// Every series sampled over `[start_ms, end_ms]`. Matcher filtering is
-    /// left to [`MemorySeriesSource`].
-    fn sample(&self, start_ms: i64, end_ms: i64) -> Result<Vec<Series>> {
+    /// Matching series sampled over `[start_ms, end_ms]`.
+    fn sample(&self, matchers: &[LabelMatcher], start_ms: i64, end_ms: i64) -> Result<Vec<Series>> {
+        // Compile and filter before running `grid` so invalid regexes fail as
+        // `EngineError::Regex` and unmatched wide ranges skip sample allocation.
+        let compiled: Vec<(&str, CompiledMatcher)> = matchers
+            .iter()
+            .map(|m| Ok((m.name.as_str(), CompiledMatcher::compile(m)?)))
+            .collect::<std::result::Result<_, EngineError>>()
+            .map_err(engine_err)?;
+        let matched: Vec<&FakeSeries> = self
+            .series
+            .iter()
+            .filter(|s| s.matches(&compiled))
+            .collect();
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
         let timestamps = self.grid(start_ms, end_ms)?;
         if timestamps.is_empty() {
             return Ok(Vec::new());
         }
-        self.series
-            .iter()
+        matched
+            .into_iter()
             .map(|s| {
                 let labels: Vec<(&str, &str)> = s
                     .labels
@@ -162,11 +197,16 @@ impl FakeSource {
                     .map(|(n, v)| (n.as_str(), v.as_str()))
                     .collect();
                 let values = timestamps.iter().map(|&t| s.shape.value_at(t)).collect();
-                Series::new(&labels, timestamps.clone(), values)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))
+                Series::new(&labels, timestamps.clone(), values).map_err(engine_err)
             })
             .collect()
     }
+}
+
+/// Carry an [`EngineError`] across DataFusion's error boundary so
+/// `promql-engine` unwraps it with its variant intact.
+fn engine_err(e: impl Into<EngineError>) -> DataFusionError {
+    DataFusionError::External(Box::new(e.into()))
 }
 
 #[async_trait]
@@ -177,10 +217,10 @@ impl SeriesSource for FakeSource {
         matchers: &[LabelMatcher],
         hints: SelectHints,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let series = self.sample(hints.start_ms, hints.end_ms)?;
-        let memory = MemorySeriesSource::try_new(series)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        memory.select(state, matchers, hints).await
+        let series = self.sample(matchers, hints.start_ms, hints.end_ms)?;
+        let memory = MemorySeriesSource::try_new(series).map_err(engine_err)?;
+        // Matchers were already compiled and applied in `sample`.
+        memory.select(state, &[], hints).await
     }
 }
 
@@ -275,7 +315,25 @@ mod tests {
 
     #[test]
     fn grid_refuses_unbounded_ranges() {
-        assert!(source().grid(0, i64::MAX / 2).is_err());
+        for (start, end) in [(0, i64::MAX / 2), (i64::MIN, i64::MAX)] {
+            let err = source().grid(start, end).unwrap_err();
+            assert!(
+                matches!(EngineError::from(err), EngineError::Query(_)),
+                "range [{start}, {end}] should unwrap to EngineError::Query"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_handles_i64_bounds_without_overflow_or_off_grid_clamp() {
+        let s = source();
+        // `i64::MAX` is not a multiple of 15_000, so a range past the last
+        // grid point must stay empty rather than clamping to `i64::MAX`.
+        assert!(s.grid(i64::MAX - 10, i64::MAX).unwrap().is_empty());
+
+        let step = 1_i64 << 62;
+        let wide = FakeSource::new(Vec::new(), step);
+        assert_eq!(wide.grid(-step, step).unwrap(), vec![-step, 0, step]);
     }
 
     #[test]
@@ -294,6 +352,34 @@ mod tests {
 
     #[test]
     fn empty_ranges_sample_nothing() {
-        assert!(source().sample(1, 14_999).unwrap().is_empty());
+        assert!(source().sample(&[], 1, 14_999).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sample_validates_regex_and_filters_before_grid() {
+        use promql_parser::ast::MatchOp;
+        use promql_parser::posrange::PositionRange;
+
+        let bad_regex = [LabelMatcher {
+            name: "job".into(),
+            op: MatchOp::RegexEqual,
+            value: "[".into(),
+            pos_range: PositionRange::default(),
+        }];
+        let err = source().sample(&bad_regex, i64::MIN, i64::MAX).unwrap_err();
+        assert!(matches!(EngineError::from(err), EngineError::Regex { .. }));
+
+        let unmatched = [LabelMatcher {
+            name: "__name__".into(),
+            op: MatchOp::Equal,
+            value: "does_not_exist".into(),
+            pos_range: PositionRange::default(),
+        }];
+        assert!(
+            source()
+                .sample(&unmatched, i64::MIN, i64::MAX)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
