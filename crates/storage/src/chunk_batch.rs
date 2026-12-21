@@ -37,6 +37,16 @@ pub(crate) struct ResolvedChunkBatch<'a> {
     pub(crate) values: &'a [f64],
 }
 
+/// Extracts a string slice borrowing directly from the underlying `Variant` value buffer, avoiding
+/// the `&self` lifetime tie on [`Variant::as_string`].
+fn string_value<'v>(value: Variant<'_, 'v>) -> Option<&'v str> {
+    match value {
+        Variant::String(s) => Some(s),
+        Variant::ShortString(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
 /// Validates a `chunk_hot_variant_v1` [`RecordBatch`], registers each row's series once per chunk
 /// (reading shredded hot labels directly from `Utf8View` and residual labels from `Variant`), and
 /// returns the borrowed sample timestamp and value columns with per-row index ranges.
@@ -152,10 +162,9 @@ pub(crate) fn resolve_chunk_batch<'a>(
     let offsets = samples_list.value_offsets();
     let mut chunks = Vec::with_capacity(rows);
     let mut total_samples = 0usize;
-    // Reusable scratch buffers so Variant strings borrow cleanly without per-row heap churn.
-    let mut hot_pairs: Vec<(&str, &str)> = Vec::with_capacity(hot_labels.len());
-    let mut owned_buf = String::new();
-    let mut owned_spans: Vec<(usize, usize, usize)> = Vec::new();
+    // Reusable scratch buffer; hot, fallback, and residual strings all borrow from `hot_labels` or
+    // `batch` so no per-row allocation or copy is needed.
+    let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(hot_labels.len());
 
     for row in 0..rows {
         let start_i32 = offsets[row];
@@ -171,16 +180,14 @@ pub(crate) fn resolve_chunk_batch<'a>(
             continue;
         }
 
-        hot_pairs.clear();
-        owned_buf.clear();
-        owned_spans.clear();
+        pairs.clear();
         if typed_struct.is_some_and(|t| !t.is_null(row)) {
             for &(key, hot_struct, fallback, sv) in &hot_cols {
                 if hot_struct.is_null(row) {
                     continue;
                 }
                 if !sv.is_null(row) {
-                    hot_pairs.push((key, sv.value(row)));
+                    pairs.push((key, sv.value(row)));
                 } else if let Some(fb) = fallback
                     && !fb.is_null(row)
                 {
@@ -189,16 +196,12 @@ pub(crate) fn resolve_chunk_batch<'a>(
                             "invalid Variant fallback for hot label `{key}` at row {row}: {e}"
                         ))
                     })?;
-                    let val = v.as_string().ok_or_else(|| {
+                    let val = string_value(v).ok_or_else(|| {
                         Error::InvalidBatch(format!(
                             "hot label `{key}` fallback at row {row} is not a string"
                         ))
                     })?;
-                    let s = owned_buf.len();
-                    owned_buf.push_str(key);
-                    let k_end = owned_buf.len();
-                    owned_buf.push_str(val);
-                    owned_spans.push((s, k_end, owned_buf.len()));
+                    pairs.push((key, val));
                 }
             }
         }
@@ -210,16 +213,12 @@ pub(crate) fn resolve_chunk_batch<'a>(
             match v {
                 Variant::Object(obj) => {
                     for (k, val) in obj.iter() {
-                        let str_val = val.as_string().ok_or_else(|| {
+                        let str_val = string_value(val).ok_or_else(|| {
                             Error::InvalidBatch(format!(
                                 "residual label `{k}` at row {row} is not a string"
                             ))
                         })?;
-                        let s = owned_buf.len();
-                        owned_buf.push_str(k);
-                        let k_end = owned_buf.len();
-                        owned_buf.push_str(str_val);
-                        owned_spans.push((s, k_end, owned_buf.len()));
+                        pairs.push((k, str_val));
                     }
                 }
                 Variant::Null => {}
@@ -231,18 +230,7 @@ pub(crate) fn resolve_chunk_batch<'a>(
             }
         }
 
-        let slot = if owned_spans.is_empty() {
-            register(names.value(row), &hot_pairs)?
-        } else {
-            let mut all_pairs = Vec::with_capacity(hot_pairs.len() + owned_spans.len());
-            all_pairs.extend_from_slice(&hot_pairs);
-            all_pairs.extend(
-                owned_spans
-                    .iter()
-                    .map(|&(s, k_end, e)| (&owned_buf[s..k_end], &owned_buf[k_end..e])),
-            );
-            register(names.value(row), &all_pairs)?
-        };
+        let slot = register(names.value(row), &pairs)?;
         total_samples = total_samples
             .checked_add(end - start)
             .ok_or(Error::LimitExceeded("batch samples"))?;
