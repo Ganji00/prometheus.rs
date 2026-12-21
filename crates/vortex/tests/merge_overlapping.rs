@@ -21,16 +21,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
 use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, RecordBatch, StringViewArray, StructArray, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryViewArray, ListArray, RecordBatch, StringViewArray, StructArray,
+    UInt32Array, UInt64Array,
 };
+use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema};
 use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use prometheus_schema::{
-    COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID, ChunkBatchBuilder,
-    STALE_NAN, STALE_NAN_BITS, Sample, SchemaConfig, hot_variant_schema, is_stale_nan,
-    validate_schema,
+    COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID,
+    ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample, SchemaConfig, hot_variant_schema,
+    is_stale_nan, sample_struct_fields, validate_schema,
 };
 use prometheus_vortex::{
     ByteBuffer, CompressionPreset, Error, default_session, merge_overlapping_batches,
@@ -76,6 +77,10 @@ struct DecodedRow {
 
 fn decode_rows(batch: &RecordBatch) -> Vec<DecodedRow> {
     let hot_labels = validate_schema(batch.schema().as_ref()).unwrap();
+    if let Some(hist) = batch.column_by_name(COL_HISTOGRAM) {
+        assert_eq!(hist.data_type(), &DataType::Null);
+        assert_eq!(hist.logical_null_count(), batch.num_rows());
+    }
     let rows = batch.num_rows();
     if rows == 0 {
         return Vec::new();
@@ -292,23 +297,64 @@ fn merge_overlapping_batches_splits_chunks_and_handles_unshredded_schema() {
         )],
     );
 
-    let merged = merge_overlapping_batches(&[p0.batch, p1.batch], Some(2)).unwrap();
-    let rows = decode_rows(&merged.batch);
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0].min_ts, 100);
-    assert_eq!(rows[0].max_ts, 200);
-    assert_eq!(rows[0].samples.len(), 2);
-    assert_eq!(rows[1].min_ts, 300);
-    assert_eq!(rows[1].max_ts, 400);
-    assert_eq!(rows[1].samples.len(), 2);
-    assert_eq!(rows[2].min_ts, 500);
-    assert_eq!(rows[2].max_ts, 500);
-    assert_eq!(rows[2].samples.len(), 1);
-    assert_eq!(merged.meta.row_count, 3);
-    assert_eq!(merged.meta.sample_count, 5);
-    assert_eq!(merged.meta.min_ts, 100);
-    assert_eq!(merged.meta.max_ts, 500);
+    let merged = merge_overlapping_batches(&[p0.batch.clone(), p1.batch.clone()], Some(2)).unwrap();
+    let expected_cfg = SchemaConfig::new(Vec::<String>::new())
+        .unwrap()
+        .with_max_samples_per_chunk(Some(2))
+        .unwrap();
+    let expected = build_batch(
+        &expected_cfg,
+        &[(
+            "cpu_seconds",
+            &[("host", "n1")],
+            &[(100, 1.0), (200, 2.0), (300, 3.0), (400, 4.0), (500, 5.0)],
+        )],
+    );
+    assert_eq!(decode_rows(&merged.batch), decode_rows(&expected.batch));
+    assert_eq!(merged.meta, expected.meta);
+    assert_eq!(merged.meta.metric_names, vec!["cpu_seconds"]);
     assert!(merged.meta.hot_label_bounds.is_empty());
+
+    // Boundary capacities: Some(1), total == cap (5), cap > total (10), and post-dedup exact multiple.
+    let one = merge_overlapping_batches(&[p0.batch.clone(), p1.batch.clone()], Some(1)).unwrap();
+    assert_eq!(one.meta.row_count, 5);
+    assert_eq!(one.meta.sample_count, 5);
+
+    let exact = merge_overlapping_batches(&[p0.batch.clone(), p1.batch.clone()], Some(5)).unwrap();
+    assert_eq!(exact.meta.row_count, 1);
+
+    let larger = merge_overlapping_batches(&[p0.batch, p1.batch], Some(10)).unwrap();
+    assert_eq!(larger.meta.row_count, 1);
+
+    // 6 raw samples with 2 duplicates = 4 unique -> Some(2) produces 2 rows (total == 2 * cap).
+    let d0 = build_batch(
+        &cfg,
+        &[(
+            "cpu_seconds",
+            &[("host", "n1")],
+            &[(100, 1.0), (200, 2.0), (300, 3.0)],
+        )],
+    );
+    let d1 = build_batch(
+        &cfg,
+        &[(
+            "cpu_seconds",
+            &[("host", "n1")],
+            &[(200, 20.0), (300, 30.0), (400, 4.0)],
+        )],
+    );
+    let dedup_split = merge_overlapping_batches(&[d0.batch, d1.batch], Some(2)).unwrap();
+    assert_eq!(dedup_split.meta.row_count, 2);
+    assert_eq!(dedup_split.meta.sample_count, 4);
+    let dedup_rows = decode_rows(&dedup_split.batch);
+    assert_eq!(
+        dedup_rows[0].samples,
+        vec![(100, 1.0f64.to_bits()), (200, 20.0f64.to_bits())]
+    );
+    assert_eq!(
+        dedup_rows[1].samples,
+        vec![(300, 30.0f64.to_bits()), (400, 4.0f64.to_bits())]
+    );
 }
 
 #[test]
@@ -318,40 +364,46 @@ fn merge_overlapping_batches_handles_empty_and_rejects_invalid_inputs() {
     let empty = RecordBatch::new_empty(schema.clone());
 
     let merged_empty = merge_overlapping_batches(&[empty.clone(), empty.clone()], None).unwrap();
+    let expected_empty = ChunkBatchBuilder::new(cfg.clone()).finish().unwrap();
     assert_eq!(merged_empty.batch.num_rows(), 0);
-    assert_eq!(merged_empty.meta.row_count, 0);
-    assert_eq!(merged_empty.meta.sample_count, 0);
-    assert_eq!(merged_empty.meta.min_ts, 0);
-    assert_eq!(merged_empty.meta.max_ts, 0);
+    assert_eq!(merged_empty.meta, expected_empty.meta);
+
+    // Mixed empty and non-empty batches shift `BatchView` indices cleanly.
+    let single = build_batch(&cfg, &[("up", &[("job", "api")], &[(1_000, 1.0)])]);
+    for pair in [
+        [empty.clone(), single.batch.clone()],
+        [single.batch.clone(), empty.clone()],
+    ] {
+        let merged = merge_overlapping_batches(&pair, None).unwrap();
+        assert_eq!(decode_rows(&merged.batch), decode_rows(&single.batch));
+        assert_eq!(merged.meta, single.meta);
+    }
 
     // Empty input slice rejected.
-    assert!(matches!(
-        merge_overlapping_batches(&[], None),
-        Err(Error::InvalidMerge(_))
-    ));
+    assert_invalid_merge(merge_overlapping_batches(&[], None), "at least one batch");
 
     // Zero chunk cap rejected.
-    assert!(matches!(
+    assert_invalid_merge(
         merge_overlapping_batches(std::slice::from_ref(&empty), Some(0)),
-        Err(Error::InvalidMerge(_))
-    ));
+        "max_samples_per_chunk",
+    );
 
     // Mismatched hot labels rejected.
     let other_cfg = SchemaConfig::new(["job"]).unwrap();
     let other_empty = RecordBatch::new_empty(hot_variant_schema(&other_cfg));
-    assert!(matches!(
+    assert_invalid_merge(
         merge_overlapping_batches(&[empty, other_empty], None),
-        Err(Error::InvalidMerge(_))
-    ));
+        "hot labels",
+    );
 
     // Unsorted batch rejected.
     let p_a = build_batch(&cfg, &[("b_metric", &[("job", "x")], &[(1_000, 1.0)])]);
     let p_b = build_batch(&cfg, &[("a_metric", &[("job", "x")], &[(1_000, 2.0)])]);
     let unsorted = arrow_select::concat::concat_batches(&schema, &[p_a.batch, p_b.batch]).unwrap();
-    assert!(matches!(
+    assert_invalid_merge(
         merge_overlapping_batches(&[unsorted], None),
-        Err(Error::InvalidMerge(_))
-    ));
+        "canonical sort order",
+    );
 }
 
 #[tokio::test]
@@ -1168,4 +1220,372 @@ fn merge_overlapping_batches_nan_overwrite_and_residual_label_collision() {
     let merged_empty_obj =
         merge_overlapping_batches(&[hot_only, hot_with_empty_obj], None).unwrap();
     assert_eq!(merged_empty_obj.meta.row_count, 1);
+}
+
+#[test]
+fn merge_overlapping_batches_validation_schema_layout_and_slices() {
+    let cfg = SchemaConfig::default();
+    let schema = hot_variant_schema(&cfg);
+    let empty = RecordBatch::new_empty(Arc::clone(&schema));
+    let base = build_batch(
+        &cfg,
+        &[("up", &[("job", "api")], &[(1_000, 1.0), (9_000, 9.0)])],
+    )
+    .batch;
+
+    // Invalid schema on batch 0 and batch 1.
+    let bad_schema = Arc::new(Schema::new(vec![Field::new(
+        "only",
+        DataType::UInt64,
+        false,
+    )]));
+    let bad_empty = RecordBatch::new_empty(bad_schema);
+    assert!(matches!(
+        merge_overlapping_batches(std::slice::from_ref(&bad_empty), None),
+        Err(Error::Schema(_))
+    ));
+    assert!(matches!(
+        merge_overlapping_batches(&[empty.clone(), bad_empty], None),
+        Err(Error::Schema(_))
+    ));
+
+    // Reordered same-set hot_labels rejected.
+    let ab = RecordBatch::new_empty(hot_variant_schema(
+        &SchemaConfig::new(["cluster", "job"]).unwrap(),
+    ));
+    let ba = RecordBatch::new_empty(hot_variant_schema(
+        &SchemaConfig::new(["job", "cluster"]).unwrap(),
+    ));
+    assert_invalid_merge(merge_overlapping_batches(&[ab, ba], None), "hot labels");
+
+    // Mismatched metadata (same hot_labels and fields) rejected.
+    let mut alt_meta = schema.metadata().clone();
+    alt_meta.insert("extra.key".to_owned(), "v".to_owned());
+    let meta_schema = Arc::new(Schema::new_with_metadata(schema.fields().clone(), alt_meta));
+    let meta_empty = RecordBatch::new_empty(meta_schema);
+    assert_invalid_merge(
+        merge_overlapping_batches(&[empty.clone(), meta_empty], None),
+        "metadata",
+    );
+
+    // Swapped `min_ts` and `max_ts` matches by name (values are NOT swapped) and mismatches default.
+    let min_idx = schema.index_of(COL_MIN_TS).unwrap();
+    let max_idx = schema.index_of(COL_MAX_TS).unwrap();
+    let mut swapped_fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    swapped_fields.swap(min_idx, max_idx);
+    let swapped_schema = Arc::new(Schema::new_with_metadata(
+        Fields::from(swapped_fields),
+        schema.metadata().clone(),
+    ));
+    assert_invalid_merge(
+        merge_overlapping_batches(
+            &[empty, RecordBatch::new_empty(Arc::clone(&swapped_schema))],
+            None,
+        ),
+        "fields",
+    );
+    let mut swapped_cols: Vec<ArrayRef> = base.columns().to_vec();
+    swapped_cols.swap(min_idx, max_idx);
+    let swapped_batch = RecordBatch::try_new(swapped_schema, swapped_cols).unwrap();
+    let swapped_merged = merge_overlapping_batches(&[swapped_batch], None).unwrap();
+    let swapped_rows = decode_rows(&swapped_merged.batch);
+    assert_eq!(swapped_rows[0].min_ts, 1_000);
+    assert_eq!(swapped_rows[0].max_ts, 9_000);
+
+    // Omitted `histogram` is accepted and preserves the 6-column schema.
+    let hist_idx = schema.index_of(COL_HISTOGRAM).unwrap();
+    let no_hist_fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != hist_idx)
+        .map(|(_, f)| Arc::clone(f))
+        .collect();
+    let no_hist_cols: Vec<ArrayRef> = base
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != hist_idx)
+        .map(|(_, c)| Arc::clone(c))
+        .collect();
+    let no_hist_schema = Arc::new(Schema::new_with_metadata(
+        Fields::from(no_hist_fields),
+        schema.metadata().clone(),
+    ));
+    let no_hist_batch = RecordBatch::try_new(Arc::clone(&no_hist_schema), no_hist_cols).unwrap();
+    let no_hist_merged = merge_overlapping_batches(&[no_hist_batch], None).unwrap();
+    assert_eq!(no_hist_merged.batch.num_columns(), 6);
+    assert_eq!(no_hist_merged.batch.schema(), no_hist_schema);
+
+    // Extra extension column (`tenant_id`) rejected on BOTH empty and non-empty inputs.
+    let mut ext_fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    ext_fields.push(Arc::new(Field::new("tenant_id", DataType::Utf8View, false)));
+    let ext_schema = Arc::new(Schema::new_with_metadata(
+        Fields::from(ext_fields),
+        schema.metadata().clone(),
+    ));
+    let mut ext_cols: Vec<ArrayRef> = base.columns().to_vec();
+    ext_cols.push(Arc::new(StringViewArray::from(vec!["t1"])));
+    let ext_batch = RecordBatch::try_new(Arc::clone(&ext_schema), ext_cols).unwrap();
+    assert_invalid_merge(
+        merge_overlapping_batches(&[RecordBatch::new_empty(ext_schema)], None),
+        "tenant_id",
+    );
+    assert_invalid_merge(merge_overlapping_batches(&[ext_batch], None), "tenant_id");
+
+    // Non-`Null` and non-nullable `histogram` rejected on both empty and non-empty inputs.
+    for bad_hist_field in [
+        Field::new(COL_HISTOGRAM, DataType::Binary, true),
+        Field::new(COL_HISTOGRAM, DataType::Null, false),
+    ] {
+        let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+        fields[hist_idx] = Arc::new(bad_hist_field);
+        let bad_hist_schema = Arc::new(Schema::new_with_metadata(
+            Fields::from(fields),
+            schema.metadata().clone(),
+        ));
+        assert_invalid_merge(
+            merge_overlapping_batches(&[RecordBatch::new_empty(bad_hist_schema)], None),
+            COL_HISTOGRAM,
+        );
+    }
+
+    // Duplicate top-level field name rejected.
+    let mut dup_fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    dup_fields.push(Arc::clone(&schema.fields()[0]));
+    let dup_schema = Arc::new(Schema::new_with_metadata(
+        Fields::from(dup_fields),
+        schema.metadata().clone(),
+    ));
+    assert_invalid_merge(
+        merge_overlapping_batches(&[RecordBatch::new_empty(dup_schema)], None),
+        "duplicate",
+    );
+
+    // Non-null hot-label `value` fallback, null `typed_value`, null `hot_struct`, and swapped
+    // nested struct field names are all rejected without panicking.
+    let labels = base.column_by_name(COL_LABELS).unwrap().as_struct();
+    let DataType::Struct(label_fields) = schema.field_with_name(COL_LABELS).unwrap().data_type()
+    else {
+        panic!("labels must be struct");
+    };
+    let typed_idx = label_fields.find("typed_value").unwrap().0;
+    let typed = labels.column(typed_idx).as_struct();
+    let DataType::Struct(typed_fields) = label_fields[typed_idx].data_type() else {
+        panic!("typed_value must be struct");
+    };
+    let job_idx = typed_fields.find("job").unwrap().0;
+    let job = typed.column(job_idx).as_struct();
+    let DataType::Struct(job_fields) = typed_fields[job_idx].data_type() else {
+        panic!("job must be struct");
+    };
+
+    let rebuild_labels = |new_typed: ArrayRef| -> RecordBatch {
+        let mut lc = labels.columns().to_vec();
+        lc[typed_idx] = new_typed;
+        replace_column(
+            &base,
+            COL_LABELS,
+            Arc::new(StructArray::try_new(label_fields.clone(), lc, None).unwrap()),
+        )
+    };
+    let rebuild_job = |new_job: ArrayRef| -> RecordBatch {
+        let mut tc = typed.columns().to_vec();
+        tc[job_idx] = new_job;
+        rebuild_labels(Arc::new(
+            StructArray::try_new(typed_fields.clone(), tc, None).unwrap(),
+        ))
+    };
+
+    // 1. Non-null fallback in `job.value`.
+    let mut fb_cols = job.columns().to_vec();
+    fb_cols[job_fields.find("value").unwrap().0] =
+        Arc::new(BinaryViewArray::from_iter([Some(b"raw".as_slice())]));
+    let fb_batch = rebuild_job(Arc::new(
+        StructArray::try_new(job_fields.clone(), fb_cols, None).unwrap(),
+    ));
+    assert_invalid_merge(merge_overlapping_batches(&[fb_batch], None), "fallback");
+
+    // 2. Null `labels.typed_value` struct row.
+    let null_typed = StructArray::try_new(
+        typed_fields.clone(),
+        typed.columns().to_vec(),
+        Some(NullBuffer::new_null(1)),
+    )
+    .unwrap();
+    assert_invalid_merge(
+        merge_overlapping_batches(&[rebuild_labels(Arc::new(null_typed))], None),
+        "typed_value",
+    );
+
+    // 3. Null per-hot-label struct (`job`) when `validate_schema` sees a nullable hot-label field.
+    let null_job = StructArray::try_new(
+        job_fields.clone(),
+        job.columns().to_vec(),
+        Some(NullBuffer::new_null(1)),
+    )
+    .unwrap();
+    let mut nullable_typed_fields: Vec<Arc<Field>> = typed_fields.iter().cloned().collect();
+    nullable_typed_fields[job_idx] =
+        Arc::new(typed_fields[job_idx].as_ref().clone().with_nullable(true));
+    let mut null_job_tc = typed.columns().to_vec();
+    null_job_tc[job_idx] = Arc::new(null_job);
+    let null_job_typed =
+        StructArray::try_new(Fields::from(nullable_typed_fields), null_job_tc, None).unwrap();
+    let mut nullable_label_fields: Vec<Arc<Field>> = label_fields.iter().cloned().collect();
+    nullable_label_fields[typed_idx] = Arc::new(Field::new(
+        "typed_value",
+        null_job_typed.data_type().clone(),
+        true,
+    ));
+    let mut null_job_lc = labels.columns().to_vec();
+    null_job_lc[typed_idx] = Arc::new(null_job_typed);
+    let null_job_labels =
+        StructArray::try_new(Fields::from(nullable_label_fields), null_job_lc, None).unwrap();
+    let labels_col_idx = schema.index_of(COL_LABELS).unwrap();
+    let mut null_job_schema_fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    null_job_schema_fields[labels_col_idx] = Arc::new(
+        schema.fields()[labels_col_idx]
+            .as_ref()
+            .clone()
+            .with_data_type(null_job_labels.data_type().clone()),
+    );
+    let null_job_schema = Arc::new(Schema::new_with_metadata(
+        Fields::from(null_job_schema_fields),
+        schema.metadata().clone(),
+    ));
+    let mut null_job_cols = base.columns().to_vec();
+    null_job_cols[labels_col_idx] = Arc::new(null_job_labels);
+    let null_job_batch = RecordBatch::try_new(null_job_schema, null_job_cols).unwrap();
+    assert_invalid_merge(
+        merge_overlapping_batches(&[null_job_batch], None),
+        "contains null rows",
+    );
+
+    // 4. Swapped nested field names on `job` (`value` <-> `typed_value`): Arrow rejects attaching
+    // it to the unmodified schema, and attaching it to its own schema fails `validate_schema`.
+    let swapped_job_fields = Fields::from(vec![
+        Arc::new(Field::new("typed_value", DataType::BinaryView, true)),
+        Arc::new(Field::new("value", DataType::Utf8View, true)),
+    ]);
+    let swapped_job =
+        StructArray::try_new(swapped_job_fields, job.columns().to_vec(), None).unwrap();
+    let mut swapped_tc = typed.columns().to_vec();
+    swapped_tc[job_idx] = Arc::new(swapped_job);
+    let mut swapped_typed_fields: Vec<Arc<Field>> = typed_fields.iter().cloned().collect();
+    swapped_typed_fields[job_idx] = Arc::new(Field::new(
+        "job",
+        swapped_tc[job_idx].data_type().clone(),
+        false,
+    ));
+    let swapped_typed =
+        StructArray::try_new(Fields::from(swapped_typed_fields), swapped_tc, None).unwrap();
+    let mut swapped_lc = labels.columns().to_vec();
+    swapped_lc[typed_idx] = Arc::new(swapped_typed);
+    let mut swapped_label_fields: Vec<Arc<Field>> = label_fields.iter().cloned().collect();
+    swapped_label_fields[typed_idx] = Arc::new(Field::new(
+        "typed_value",
+        swapped_lc[typed_idx].data_type().clone(),
+        true,
+    ));
+    let swapped_labels =
+        StructArray::try_new(Fields::from(swapped_label_fields), swapped_lc, None).unwrap();
+    let mut swapped_batch_cols = base.columns().to_vec();
+    swapped_batch_cols[labels_col_idx] = Arc::new(swapped_labels.clone());
+    assert!(RecordBatch::try_new(Arc::clone(&schema), swapped_batch_cols.clone()).is_err());
+    let mut swapped_schema_fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    swapped_schema_fields[labels_col_idx] = Arc::new(
+        schema.fields()[labels_col_idx]
+            .as_ref()
+            .clone()
+            .with_data_type(swapped_labels.data_type().clone()),
+    );
+    let swapped_nested_batch = RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(
+            Fields::from(swapped_schema_fields),
+            schema.metadata().clone(),
+        )),
+        swapped_batch_cols,
+    )
+    .unwrap();
+    assert!(matches!(
+        merge_overlapping_batches(&[swapped_nested_batch], None),
+        Err(Error::Schema(_))
+    ));
+
+    // Empty `__name__` rejected.
+    let empty_name = replace_column(&base, COL_NAME, Arc::new(StringViewArray::from(vec![""])));
+    assert_invalid_merge(merge_overlapping_batches(&[empty_name], None), "empty");
+
+    // Empty `samples` list rejected.
+    let empty_samples_inner = StructArray::try_new(
+        sample_struct_fields(),
+        vec![
+            arrow_array::new_empty_array(&DataType::Timestamp(
+                arrow_schema::TimeUnit::Millisecond,
+                None,
+            )),
+            arrow_array::new_empty_array(&DataType::Float64),
+        ],
+        None,
+    )
+    .unwrap();
+    let empty_samples = ListArray::try_new(
+        Arc::new(Field::new(
+            "item",
+            DataType::Struct(sample_struct_fields()),
+            false,
+        )),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 0])),
+        Arc::new(empty_samples_inner),
+        None,
+    )
+    .unwrap();
+    let empty_samples_batch = replace_column(&base, COL_SAMPLES, Arc::new(empty_samples));
+    assert_invalid_merge(
+        merge_overlapping_batches(&[empty_samples_batch], None),
+        "at least one sample",
+    );
+
+    // Sliced `RecordBatch` inputs with non-zero offsets merge only the sliced rows.
+    let full = build_batch(
+        &cfg,
+        &[
+            ("a_metric", &[("job", "api")], &[(100, 1.0), (200, 2.0)]),
+            (
+                "b_metric",
+                &[("job", "api"), ("handler", "/v1")],
+                &[(300, 3.0), (400, 4.0)],
+            ),
+            ("c_metric", &[("job", "api")], &[(500, 5.0)]),
+        ],
+    )
+    .batch;
+    let full2 = build_batch(
+        &cfg,
+        &[
+            ("a_metric", &[("job", "api")], &[(100, 99.0)]),
+            (
+                "b_metric",
+                &[("job", "api"), ("handler", "/v1")],
+                &[(400, 40.0), (600, 6.0)],
+            ),
+            ("c_metric", &[("job", "api")], &[(500, 99.0)]),
+        ],
+    )
+    .batch;
+    let sliced = merge_overlapping_batches(&[full.slice(1, 1), full2.slice(1, 1)], None).unwrap();
+    let expected_sliced = build_batch(
+        &cfg,
+        &[(
+            "b_metric",
+            &[("job", "api"), ("handler", "/v1")],
+            &[(300, 3.0), (400, 40.0), (600, 6.0)],
+        )],
+    );
+    assert_eq!(
+        decode_rows(&sliced.batch),
+        decode_rows(&expected_sliced.batch)
+    );
+    assert_eq!(sliced.meta, expected_sliced.meta);
 }
