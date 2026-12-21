@@ -280,4 +280,40 @@ mod tests {
         assert!(pending.labels(b).all_hot());
         assert_eq!(pending.labels(c).iter().count(), 0);
     }
+
+    #[test]
+    fn sort_keep_last_only_touches_items_from_start() {
+        // The prefix is unsorted, repeats a key, and ends with a key that the tail also has.
+        let prefix = [(9, 'x'), (9, 'y'), (1, 'z')];
+        let sorted = |tail: &[(i32, char)]| {
+            let mut items = [&prefix, tail].concat();
+            sort_keep_last(&mut items, prefix.len(), |(key, _)| key);
+            assert_eq!(items[..prefix.len()], prefix);
+            items.split_off(prefix.len())
+        };
+
+        assert_eq!(sorted(&[]), []);
+        assert_eq!(sorted(&[(1, 'a'), (2, 'b')]), [(1, 'a'), (2, 'b')]);
+        // Already sorted, but with adjacent duplicates.
+        assert_eq!(
+            sorted(&[(1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')]),
+            [(1, 'b'), (2, 'e')]
+        );
+        assert_eq!(
+            sorted(&[(2, 'a'), (1, 'b'), (2, 'c')]),
+            [(1, 'b'), (2, 'c')]
+        );
+    }
+
+    #[test]
+    fn sort_keep_last_keeps_the_last_pushed_of_many_duplicates() {
+        // Long enough that an unstable sort would reorder equal keys.
+        let mut items: Vec<(usize, usize)> = (0..1000).map(|i| (i * 7 % 10, i)).collect();
+        sort_keep_last(&mut items, 100, |(key, _)| key);
+        assert_eq!(items.len(), 110);
+        for (key, item) in items[100..].iter().enumerate() {
+            let last = (0..1000).rfind(|i| i * 7 % 10 == key).unwrap();
+            assert_eq!(*item, (key, last));
+        }
+    }
 }

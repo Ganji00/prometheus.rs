@@ -294,7 +294,7 @@ mod tests {
     use parquet_variant_compute::{VariantArray, unshred_variant};
 
     use super::*;
-    use crate::{STALE_NAN, is_stale_nan, validate_schema};
+    use crate::{STALE_NAN, compute_series_id, is_stale_nan, validate_schema};
 
     /// Decodes the `labels` column of every row into `(name, value)` pairs.
     fn decode_labels(batch: &RecordBatch) -> Vec<Vec<(String, String)>> {
@@ -556,6 +556,61 @@ mod tests {
         assert_eq!(
             values.as_primitive::<Float64Type>().values(),
             &[5.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        );
+    }
+
+    #[test]
+    fn series_id_column_matches_compute_series_id() {
+        // `Zone` sorts before `__name__`; `job` is overwritten and `handler` is cleared.
+        let messy = [
+            ("job", "old"),
+            ("handler", "/"),
+            ("Zone", "a"),
+            ("job", "new"),
+            ("handler", ""),
+            ("empty", ""),
+            ("__name__", "ignored"),
+        ];
+        let mut b = ChunkBatchBuilder::new(SchemaConfig::default());
+        for (name, labels) in [
+            ("up", &messy[..]),
+            ("down", &[("pod", "p-1")]),
+            ("bare", &[]),
+        ] {
+            b.push_series(name, labels.iter().copied(), [Sample::new(1000, 1.0)])
+                .unwrap();
+        }
+
+        let built = b.finish().unwrap();
+        let series_ids = built.batch.column(1).as_primitive::<UInt64Type>();
+        // Rows are sorted by name.
+        assert_eq!(
+            series_ids.values(),
+            &[
+                compute_series_id("bare", []),
+                compute_series_id("down", [("pod", "p-1")]),
+                compute_series_id("up", messy),
+            ]
+        );
+        assert_eq!(
+            series_ids.value(2),
+            compute_series_id("up", [("Zone", "a"), ("job", "new")])
+        );
+    }
+
+    #[test]
+    fn rejects_more_samples_than_arrow_offsets_can_address() {
+        let mut b = ChunkBatchBuilder::new(SchemaConfig::default());
+        for name in ["a", "b"] {
+            b.push_series(name, [], [Sample::new(1000, 1.0)]).unwrap();
+        }
+        // Fake the range, because that many real samples would need 32 GiB. With the other chunk
+        // the total is one too many. `finish` must fail before it reads the samples.
+        b.chunks[0].samples = 0..i32::MAX as usize;
+        let err = b.finish().unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidData(msg) if msg.contains("i32::MAX")),
+            "{err}"
         );
     }
 }
