@@ -54,7 +54,7 @@ Commits are visible to every snapshot that starts after `commit` returns. Snapsh
 | `UnknownSeries` | The series was evicted after `series_idle_timeout`. | Register it again and retry. |
 | `TotalFull` | All tenants together have reached their limit. | Reject the write, or flush and retry. |
 
-Building a batch allocates the finished batch on top, plus working memory in proportion to the labels of the series in one table. Only one batch is built at a time.
+Building a batch allocates the finished batch on top, plus working memory for the labels of the series in one table, 8 bytes per slot of the series registry, and up to about 48 bytes per sample of the largest series that has to be sorted. Only one batch is built at a time, over all tenants.
 
 ## `Tenants`
 

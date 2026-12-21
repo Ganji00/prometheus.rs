@@ -112,6 +112,17 @@ impl Segment {
         self.timestamps.extend(other.timestamps.drain(..fits));
         self.values.extend(other.values.drain(..fits));
     }
+
+    /// Copies all samples of `other`, which must fit, in front of the ones in this segment.
+    fn prepend(&mut self, other: &Self) {
+        debug_assert!(self.budget.is_some() && self.room() >= other.len());
+        self.series.extend_from_slice(&other.series);
+        self.series.rotate_right(other.len());
+        self.timestamps.extend_from_slice(&other.timestamps);
+        self.timestamps.rotate_right(other.len());
+        self.values.extend_from_slice(&other.values);
+        self.values.rotate_right(other.len());
+    }
 }
 
 impl Drop for Segment {
@@ -130,7 +141,9 @@ pub(crate) struct Table {
     id: u64,
     /// Time when the table became active.
     started_ms: u64,
-    /// Every segment has samples. Commits fill up the last one unless a snapshot shares it.
+    /// Every segment has samples, and any two neighbors have more than [`SEGMENT_LEN`] together. So
+    /// no matter how snapshots and commits overlap, segments are at least half full on average, except
+    /// for a single one.
     segments: Vec<Arc<Segment>>,
     len: usize,
 }
@@ -163,9 +176,19 @@ impl Table {
     /// The table either copies the samples or keeps `segment` itself. What is left in `segment` can be
     /// dropped after releasing the log.
     fn append(&mut self, segment: &mut Segment) {
+        if segment.len() == 0 {
+            return;
+        }
         self.len += segment.len();
-        if let Some(last) = self.segments.last_mut().and_then(Arc::get_mut) {
-            last.fill_from(segment);
+        if let Some(last) = self.segments.last_mut() {
+            if let Some(last) = Arc::get_mut(last) {
+                last.fill_from(segment);
+            } else if last.len() <= segment.room() {
+                // A snapshot shares the last segment, so it cannot change. Replace it instead of
+                // leaving it partly filled, or frequent snapshots would use up the budget.
+                segment.prepend(last);
+                *last = Arc::new(mem::take(segment));
+            }
         }
         if segment.len() > 0 {
             self.segments.push(Arc::new(mem::take(segment)));
@@ -204,10 +227,11 @@ pub(crate) struct Log {
 }
 
 impl Log {
-    pub(crate) fn new(max_table_len: usize) -> Self {
+    /// Creates an empty log whose first table gets the id `first_table`.
+    pub(crate) fn new(max_table_len: usize, first_table: u64) -> Self {
         Self {
             max_table_len,
-            active: Table::new(0, 0),
+            active: Table::new(first_table, 0),
             sealed: VecDeque::new(),
             snapshots: BTreeMap::new(),
             epoch: 0,
@@ -220,6 +244,11 @@ impl Log {
     /// Returns the number of samples in all tables.
     pub(crate) fn len(&self) -> usize {
         self.sealed.iter().map(|q| q.table.len).sum::<usize>() + self.active.len
+    }
+
+    /// Returns the id of the active table, which is higher than that of every sealed one so far.
+    pub(crate) fn active_id(&self) -> u64 {
+        self.active.id
     }
 
     /// Registers a new appender and returns its epoch.
@@ -394,7 +423,7 @@ mod tests {
     #[test]
     fn snapshots_do_not_change_and_only_hold_a_segment_while_they_exist() {
         let budget = Arc::new(Budget::new(100 * SEGMENT_BYTES, None));
-        let mut log = Log::new(SEGMENT_LEN);
+        let mut log = Log::new(SEGMENT_LEN, 0);
         commit(&mut log, &budget, 0..1);
         let snapshot = log.start_snapshot();
         commit(&mut log, &budget, 1..2);
@@ -403,15 +432,39 @@ mod tests {
 
         log.finish_snapshot(snapshot[0].id());
         drop(snapshot);
+        assert_eq!(budget.used(), SEGMENT_BYTES);
         commit(&mut log, &budget, 2..3);
-        assert_eq!(budget.used(), 2 * SEGMENT_BYTES);
+        assert_eq!(budget.used(), SEGMENT_BYTES);
         assert_eq!(timestamps(&log.start_snapshot()), [0, 1, 2]);
+    }
+
+    #[test]
+    fn snapshots_during_commits_leave_segments_at_least_half_full() {
+        for len in [1, 7, 400, 513, 1000, SEGMENT_LEN] {
+            let budget = Arc::new(Budget::new(200 * SEGMENT_BYTES, None));
+            let mut log = Log::new(100 * SEGMENT_LEN, 0);
+            let mut committed = 0;
+            for _ in 0..90 {
+                // Every commit finds its last segment shared.
+                let snapshot = log.start_snapshot();
+                commit(&mut log, &budget, committed..committed + len);
+                assert_eq!(timestamps(&snapshot).len(), committed);
+                committed += len;
+                if let Some(oldest) = snapshot.first() {
+                    log.finish_snapshot(oldest.id());
+                }
+            }
+            let max_segments = (2 * committed).div_ceil(SEGMENT_LEN) + 1;
+            assert!(budget.used() <= max_segments * SEGMENT_BYTES, "{len}");
+            let expected: Vec<i64> = (0..committed as i64).collect();
+            assert_eq!(timestamps(&log.start_snapshot()), expected);
+        }
     }
 
     #[test]
     fn rotates_before_a_commit_that_does_not_fit_and_when_full() {
         let budget = Arc::new(Budget::new(100 * SEGMENT_BYTES, None));
-        let mut log = Log::new(SEGMENT_LEN);
+        let mut log = Log::new(SEGMENT_LEN, 0);
         assert!(!log.rotate(0));
         commit(&mut log, &budget, 0..1000);
         assert!(log.claim().is_none());
@@ -433,7 +486,7 @@ mod tests {
     #[test]
     fn old_samples_are_gone_after_appenders_tables_and_snapshots() {
         let budget = Arc::new(Budget::new(100 * SEGMENT_BYTES, None));
-        let mut log = Log::new(SEGMENT_LEN);
+        let mut log = Log::new(SEGMENT_LEN, 0);
         let old = log.start_appender();
         log.start_epoch();
         let new = log.start_appender();

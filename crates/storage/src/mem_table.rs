@@ -33,6 +33,9 @@ use crate::{Error, Result, SealedTable, Snapshot};
 
 static NEXT_TABLE_ID: AtomicU32 = AtomicU32::new(0);
 
+/// Most segments that a table can have, because a batch cannot hold more than `i32::MAX` samples.
+const MAX_TABLE_SEGMENTS: usize = i32::MAX as usize / SEGMENT_LEN;
+
 /// Hard memory limits of a [`MemTable`], and when it seals tables and evicts series to stay below them.
 ///
 /// Work that would exceed a limit fails with an error. The table never blocks or discards committed
@@ -42,11 +45,13 @@ pub struct Limits {
     /// Bytes for samples, whether staged in an appender, committed, sealed, or held by a snapshot.
     ///
     /// Samples take 20 bytes each and are allocated about 20 KiB at a time, so every appender with
-    /// staged samples uses at least that much. A smaller limit rejects all samples.
+    /// staged samples uses at least that much. A smaller limit rejects all samples. Committing while a
+    /// snapshot exists can leave allocations partly filled, but on average at least half full.
     ///
     /// Leave room for several tables, so that writers can continue while one is flushed.
     pub max_sample_bytes: usize,
-    /// Samples per table, rounded down to a multiple of 1024 and at least 1024.
+    /// Samples per table, rounded down to a multiple of 1024 and at least 1024. Values above
+    /// [`i32::MAX`] are lowered to it, because a batch cannot hold more samples.
     ///
     /// A table that is full gets sealed. No table exceeds this, which bounds the size of a batch and
     /// the memory for building it. It also limits the size of a single commit.
@@ -125,7 +130,7 @@ pub struct Limits {
 ///
 /// Samples may be committed in any order. Rows hold them sorted by timestamp, and the most recently
 /// committed sample wins when a series has several with the same timestamp. This only applies within
-/// one batch. Between batches, use [`SealedTable::id`] to find the most recent one.
+/// one batch. Between batches of the same table, use [`SealedTable::id`] to find the most recent one.
 ///
 /// # Memory
 ///
@@ -134,8 +139,15 @@ pub struct Limits {
 /// finishes.
 ///
 /// Building a batch is not covered by the limits. It allocates the finished batch, plus working memory
-/// in proportion to the labels of the series in one table, but not to their samples. Only one batch is
-/// built at a time, so the working memory does not add up. Finished batches belong to the caller.
+/// for:
+///
+/// - the labels of the series that have samples in the table,
+/// - 8 bytes for every slot of the series registry, whether its series has samples or not,
+/// - sorting samples, if some were committed out of order or with equal timestamps. This is done one
+///   series at a time, and takes up to about 48 bytes per sample of the largest such series.
+///
+/// Only one batch is built at a time, so the working memory does not add up. This includes all tenants
+/// of a [`Tenants`](crate::Tenants) collection. Finished batches belong to the caller.
 ///
 /// # Eviction
 ///
@@ -171,18 +183,21 @@ impl MemTable {
     /// Creates an empty table whose batches follow `config`.
     #[must_use]
     pub fn new(config: SchemaConfig, limits: Limits) -> Self {
-        Self::with_shared(config, limits, None, Arc::default())
+        Self::with_shared(config, limits, None, Arc::default(), 0)
     }
 
-    /// Creates a table that shares a budget and a build lock with others.
+    /// Creates a table that shares a budget and a build lock with others, and whose first sealed table
+    /// gets the id `first_table`.
     pub(crate) fn with_shared(
         config: SchemaConfig,
         limits: Limits,
         total: Option<Arc<Budget>>,
         build: Arc<Mutex<()>>,
+        first_table: u64,
     ) -> Self {
         let registry = SeriesRegistry::new(Budget::new(limits.max_series_bytes, total.clone()));
-        let max_table_segments = (limits.max_table_samples / SEGMENT_LEN).max(1);
+        let max_table_segments =
+            (limits.max_table_samples / SEGMENT_LEN).clamp(1, MAX_TABLE_SEGMENTS);
         Self {
             id: NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed),
             config,
@@ -192,7 +207,7 @@ impl MemTable {
             states: Arc::clone(registry.states()),
             registry: RwLock::new(registry),
             budget: Arc::new(Budget::new(limits.max_sample_bytes, total)),
-            log: Mutex::new(Log::new(max_table_segments * SEGMENT_LEN)),
+            log: Mutex::new(Log::new(max_table_segments * SEGMENT_LEN, first_table)),
             build,
         }
     }
@@ -266,6 +281,11 @@ impl MemTable {
     /// Returns true if the table holds neither samples nor series.
     pub(crate) fn is_unused(&self) -> bool {
         self.sample_bytes() == 0 && self.registry().is_empty()
+    }
+
+    /// Returns an id that is higher than that of every table sealed so far.
+    pub(crate) fn next_sealed_id(&self) -> u64 {
+        self.log().active_id()
     }
 
     /// Returns all committed samples that have not been flushed.
@@ -429,9 +449,9 @@ impl Appender<'_> {
     /// Stages the samples of an Arrow batch with any schema that `layout` can describe, and returns how
     /// many there were.
     ///
-    /// Registers the series it finds. Rows with a null value have no sample and are skipped. Fails like
-    /// [`append`](Self::append) and [`MemTable::register`], or with [`Error::InvalidBatch`], but stages
-    /// either all samples or none.
+    /// Registers the series it finds. Rows with a null value have no sample and are skipped, whatever
+    /// their timestamp is. Fails like [`append`](Self::append) and [`MemTable::register`], or with
+    /// [`Error::InvalidBatch`], but stages either all samples or none.
     ///
     /// Timestamps and values are copied as whole columns. Consecutive rows of the same series need a
     /// single lookup, so batches that are sorted by series are the fastest.
@@ -790,6 +810,19 @@ mod tests {
         let lens: Vec<_> = sealed.iter().map(|rows| rows[0].1.len()).collect();
         assert_eq!(lens, [max, max - 1]);
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn tables_never_outgrow_a_batch() {
+        for max_table_samples in [i32::MAX as usize + 1, usize::MAX] {
+            let table = table(Limits {
+                max_table_samples,
+                ..LIMITS
+            });
+            let max = table.max_table_segments * SEGMENT_LEN;
+            assert!(i32::try_from(max).is_ok());
+            assert!(i32::try_from(max + SEGMENT_LEN).is_err());
+        }
     }
 
     #[test]

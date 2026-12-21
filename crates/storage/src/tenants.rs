@@ -89,7 +89,15 @@ pub struct Tenants {
     limits: TenantLimits,
     total: Arc<Budget>,
     build: Arc<Mutex<()>>,
-    tables: RwLock<BTreeMap<Arc<str>, Arc<MemTable>>>,
+    tables: RwLock<Tables>,
+}
+
+#[derive(Debug, Default)]
+struct Tables {
+    by_tenant: BTreeMap<Arc<str>, Arc<MemTable>>,
+    /// Higher than the id of every table that removed tenants have sealed. New tenants start here, so
+    /// that ids keep increasing for one that comes back.
+    first_table: u64,
 }
 
 impl Tenants {
@@ -120,10 +128,10 @@ impl Tenants {
             return Ok(table);
         }
         let mut tables = self.tables.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(table) = tables.get(tenant) {
+        if let Some(table) = tables.by_tenant.get(tenant) {
             return Ok(Arc::clone(table));
         }
-        if tables.len() >= self.limits.max_tenants {
+        if tables.by_tenant.len() >= self.limits.max_tenants {
             return Err(Error::TooManyTenants);
         }
         let table = Arc::new(MemTable::with_shared(
@@ -131,21 +139,23 @@ impl Tenants {
             limits,
             Some(Arc::clone(&self.total)),
             Arc::clone(&self.build),
+            tables.first_table,
         ));
-        tables.insert(tenant.into(), Arc::clone(&table));
+        tables.by_tenant.insert(tenant.into(), Arc::clone(&table));
         Ok(table)
     }
 
     /// Returns the table of a tenant that already exists.
     pub fn get(&self, tenant: &str) -> Option<Arc<MemTable>> {
         let tables = self.tables.read().unwrap_or_else(PoisonError::into_inner);
-        tables.get(tenant).map(Arc::clone)
+        tables.by_tenant.get(tenant).map(Arc::clone)
     }
 
     /// Returns all tenants and their tables, sorted by tenant.
     pub fn tables(&self) -> Vec<(Arc<str>, Arc<MemTable>)> {
         let tables = self.tables.read().unwrap_or_else(PoisonError::into_inner);
         tables
+            .by_tenant
             .iter()
             .map(|(tenant, table)| (Arc::clone(tenant), Arc::clone(table)))
             .collect()
@@ -162,8 +172,18 @@ impl Tenants {
     /// Series only go away after [`Limits::series_idle_timeout`].
     pub fn remove_unused(&self) {
         let mut tables = self.tables.write().unwrap_or_else(PoisonError::into_inner);
-        // Nobody can get at a table while the map is locked, so an unshared one stays unshared.
-        tables.retain(|_, table| Arc::get_mut(table).is_none_or(|table| !table.is_unused()));
+        let Tables {
+            by_tenant,
+            first_table,
+        } = &mut *tables;
+        by_tenant.retain(|_, table| {
+            // Nobody can get at a table while the map is locked, so an unshared one stays unshared.
+            let unused = Arc::get_mut(table).is_some_and(|table| table.is_unused());
+            if unused {
+                *first_table = table.next_sealed_id().max(*first_table);
+            }
+            !unused
+        });
     }
 }
 
@@ -256,5 +276,26 @@ mod tests {
         assert_eq!(left, [Arc::from("b")]);
         assert_eq!(tenants.total_bytes(), b.sample_bytes() + b.series_bytes());
         drop((b, tenants));
+    }
+
+    #[test]
+    fn table_ids_keep_increasing_when_a_tenant_comes_back() {
+        let tenants = tenants(usize::MAX);
+        let flush = |tenant: &str| {
+            let table = tenants.table(tenant).unwrap();
+            let up = table.register("up", []).unwrap();
+            fill(&table, up);
+            table.rotate();
+            let sealed = table.next_flush().unwrap();
+            let id = sealed.id();
+            sealed.finish();
+            // Frees the series that finishing has retired.
+            table.rotate();
+            id
+        };
+        assert_eq!([flush("a"), flush("a"), flush("b")], [0, 1, 0]);
+        tenants.remove_unused();
+        assert!(tenants.tables().is_empty());
+        assert_eq!([flush("b"), flush("a"), flush("a")], [2, 2, 3]);
     }
 }

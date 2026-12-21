@@ -47,6 +47,10 @@ impl<'t> SealedTable<'t> {
     ///
     /// When two tables have a sample for the same series and timestamp, the one in the table with the
     /// higher id was committed later.
+    ///
+    /// Only compare ids from the same [`MemTable`], or from the same tenant of a
+    /// [`Tenants`](crate::Tenants) collection, where they keep increasing even if the tenant is removed
+    /// and created again. Ids start over with a new `MemTable` or `Tenants`, so also after a restart.
     pub fn id(&self) -> u64 {
         self.table.id()
     }
@@ -58,7 +62,16 @@ impl<'t> SealedTable<'t> {
 
     /// Builds the batch to write to storage.
     ///
-    /// Waits for other builds of the same [`MemTable`], but does not block writers.
+    /// Waits for other builds of the same [`MemTable`], and for those of all other tenants if it belongs
+    /// to a [`Tenants`](crate::Tenants) collection. Does not block writers.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the labels do not fit in one batch, which can hold 2 GiB of those that are not shredded.
+    /// Trying again does not help then, and [`MemTable::next_flush`] keeps returning this table first
+    /// once it is dropped. Call [`finish`](Self::finish) to give up its samples. A lower
+    /// [`Limits::max_table_samples`](crate::Limits::max_table_samples) avoids this, because it also
+    /// limits the number of series per table.
     pub fn build(&self) -> Result<BuiltBatch> {
         self.owner.build(&self.table)
     }
@@ -82,6 +95,9 @@ impl Drop for SealedTable<'_> {
 /// Iterating builds one batch per table, oldest first, so that only one has to be in memory at a time.
 /// A series can appear in several batches. When they have samples with the same timestamp, the later
 /// batch wins.
+///
+/// Building waits for other builds like [`SealedTable::build`], including those of all other tenants in
+/// a [`Tenants`](crate::Tenants) collection.
 ///
 /// The samples count towards [`Limits::max_sample_bytes`](crate::Limits::max_sample_bytes) until their
 /// batch is built or the snapshot is dropped, even if they are flushed in the meantime.

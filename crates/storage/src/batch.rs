@@ -41,7 +41,7 @@ pub enum MetricName {
 /// Columns are found by name, so their order does not matter:
 ///
 /// - Timestamps can be of any Arrow timestamp type, or `Int64` in milliseconds. Precision below a
-///   millisecond is dropped.
+///   millisecond is dropped. They can only be null in rows whose value is null too.
 /// - Values can be `Float64`, `Float32`, or 32 and 64-bit integers.
 /// - Names and labels can be `Utf8`, `LargeUtf8`, `Utf8View`, or dictionaries of those. Null and empty
 ///   labels are absent.
@@ -124,7 +124,11 @@ impl BatchLayout {
         mut register: impl FnMut(&str, &[(&str, &str)]) -> Result<u32>,
     ) -> Result<ResolvedSamples<'a>> {
         let value = column(batch, &self.value)?;
-        let mut timestamps = timestamps_ms(&self.timestamp, column(batch, &self.timestamp)?)?;
+        // Rows without a value have no sample. Their timestamps do not matter, and they must not
+        // register a series either.
+        let nulls = value.nulls().filter(|nulls| nulls.null_count() > 0);
+        let timestamp = column(batch, &self.timestamp)?;
+        let mut timestamps = timestamps_ms(&self.timestamp, timestamp, nulls)?;
         let mut values = float_values(&self.value, value)?;
         let name = match &self.name {
             MetricName::Column(name) => Some(StringColumn::new(name, column(batch, name)?)?),
@@ -138,8 +142,6 @@ impl BatchLayout {
             column.mark_changes(&mut changes);
         }
 
-        // Rows without a value have no sample, and must not register a series either.
-        let nulls = value.nulls().filter(|nulls| nulls.null_count() > 0);
         let mut series = Vec::with_capacity(batch.num_rows());
         let mut pairs = Vec::with_capacity(labels.len());
         let mut current = None;
@@ -310,8 +312,18 @@ fn unsupported(name: &str, array: &dyn Array, expected: &str) -> Error {
     Error::InvalidBatch(format!("`{name}` must contain {expected}, got {actual}"))
 }
 
-fn timestamps_ms<'a>(name: &str, array: &'a dyn Array) -> Result<Cow<'a, [i64]>> {
-    if array.null_count() > 0 {
+/// Converts timestamps to milliseconds. Those in rows that are null in `skipped` are not checked, and
+/// their results have no meaning.
+fn timestamps_ms<'a>(
+    name: &str,
+    array: &'a dyn Array,
+    skipped: Option<&NullBuffer>,
+) -> Result<Cow<'a, [i64]>> {
+    let is_skipped = |row| skipped.is_some_and(|skipped| skipped.is_null(row));
+    if let Some(nulls) = array.nulls()
+        && nulls.null_count() > 0
+        && !skipped.is_some_and(|skipped| skipped.contains(nulls))
+    {
         return Err(Error::InvalidBatch(format!("`{name}` has null timestamps")));
     }
     let divide = |values: &[i64], by| values.iter().map(|ts| ts.div_euclid(by)).collect();
@@ -330,7 +342,10 @@ fn timestamps_ms<'a>(name: &str, array: &'a dyn Array) -> Result<Cow<'a, [i64]>>
         }
         DataType::Timestamp(TimeUnit::Second, _) => {
             let values = array.as_primitive::<TimestampSecondType>().values();
-            let ms = values.iter().map(|ts| ts.checked_mul(1_000));
+            let ms = values.iter().enumerate().map(|(row, ts)| {
+                let ms = ts.checked_mul(1_000);
+                ms.or_else(|| is_skipped(row).then_some(0))
+            });
             ms.collect::<Option<_>>()
                 .ok_or_else(|| Error::InvalidBatch(format!("`{name}` is out of range")))?
         }
@@ -461,6 +476,26 @@ mod tests {
             resolve(&layout("float").with_labels([("", ""); 0]), &batch).unwrap();
         assert_eq!(registered, [series("m", &[])]);
         assert_eq!(samples, [(0, 1, 0.5), (0, -1, 1.5), (0, 5, 2.5)]);
+    }
+
+    #[test]
+    fn ignores_timestamps_of_rows_without_a_value() {
+        let layout = BatchLayout::new(MetricName::Constant("m".into()), "ts", "value");
+        let resolve = |values: Vec<Option<i64>>| {
+            let ts = TimestampSecondArray::from(vec![Some(1), None, Some(i64::MAX), Some(4)]);
+            let batch = batch(vec![
+                ("ts", Arc::new(ts)),
+                ("value", Arc::new(Int64Array::from(values))),
+            ]);
+            resolve(&layout, &batch)
+        };
+        let (_, samples) = resolve(vec![Some(5), None, None, Some(6)]).unwrap();
+        assert_eq!(samples, [(0, 1_000, 5.0), (0, 4_000, 6.0)]);
+
+        let err = resolve(vec![None, Some(5), None, Some(6)]).unwrap_err();
+        assert!(err.to_string().contains("null timestamps"), "{err}");
+        let err = resolve(vec![Some(5), None, Some(6), None]).unwrap_err();
+        assert!(err.to_string().contains("out of range"), "{err}");
     }
 
     #[test]
