@@ -427,32 +427,36 @@ impl Decompressor {
                 let mut cursor = compressed;
                 // Support both single-frame and concatenated multi-frame zstd streams.
                 while !cursor.is_empty() {
-                    let (frame_window_size, declared_fcs, _reserved_bit) =
-                        match peek_zstd_frame_header(cursor)? {
-                            ZstdFrameStart::Skippable { total_len } => {
-                                // Per RFC 8878 §3.1.2, decoders must skip skippable frames.
-                                cursor = &cursor[total_len..];
-                                continue;
+                    let (frame_window_size, declared_fcs) = match peek_zstd_frame_header(cursor)? {
+                        ZstdFrameStart::Skippable { total_len } => {
+                            // Per RFC 8878 §3.1.2, decoders must skip skippable frames.
+                            cursor = &cursor[total_len..];
+                            continue;
+                        }
+                        ZstdFrameStart::Data {
+                            window_size,
+                            fcs,
+                            dict_id,
+                            reserved_bit,
+                        } => {
+                            if reserved_bit {
+                                return Err(IngestError::Decompress(
+                                    "zstd header: reserved bit set".to_owned(),
+                                ));
                             }
-                            ZstdFrameStart::Data {
-                                window_size,
-                                fcs,
-                                dict_id,
-                                reserved_bit,
-                            } => {
-                                if dict_id != 0 {
-                                    return Err(IngestError::Decompress(format!(
-                                        "zstd header: unsupported dictionary id {dict_id}"
-                                    )));
-                                }
-                                if window_size > max_zstd_window_bytes {
-                                    return Err(IngestError::Decompress(format!(
-                                        "zstd header: window size {window_size} exceeds limit {max_zstd_window_bytes}"
-                                    )));
-                                }
-                                (window_size, fcs, reserved_bit)
+                            if dict_id != 0 {
+                                return Err(IngestError::Decompress(format!(
+                                    "zstd header: unsupported dictionary id {dict_id}"
+                                )));
                             }
-                        };
+                            if window_size > max_zstd_window_bytes {
+                                return Err(IngestError::Decompress(format!(
+                                    "zstd header: window size {window_size} exceeds limit {max_zstd_window_bytes}"
+                                )));
+                            }
+                            (window_size, fcs)
+                        }
+                    };
 
                     let remaining_bytes = max_decoded_bytes.saturating_sub(self.buf.len());
                     // Reject frames whose declared Frame_Content_Size exceeds the remaining
@@ -543,6 +547,17 @@ impl Decompressor {
                         self.zstd
                             .decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBlocks(1))
                             .map_err(|e| IngestError::Decompress(format!("zstd decode: {e}")))?;
+                    }
+
+                    // Per RFC 8878 §3.1.1.1.4, reject frames whose actual decoded byte count
+                    // disagrees with a declared Frame_Content_Size (ruzstd does not verify this).
+                    if let Some(expected_fcs) = declared_fcs {
+                        let actual = (self.buf.len() - frame_start) as u64;
+                        if actual != expected_fcs {
+                            return Err(IngestError::Decompress(format!(
+                                "zstd frame content size mismatch: decoded {actual} bytes, header declared {expected_fcs}"
+                            )));
+                        }
                     }
 
                     // ruzstd records and hashes the optional 4-byte content checksum but never
@@ -959,5 +974,57 @@ mod tests {
             "got: {err}"
         );
         assert_eq!(dec.buf.capacity(), 0);
+    }
+
+    #[test]
+    fn zstd_rejects_reserved_header_bit_and_fcs_mismatch() {
+        let mut dec = Decompressor::new();
+
+        // Reserved_Bit (bit 3 = 0x08) set in Frame_Header_Descriptor -> 400 Decompress.
+        let mut reserved_frame = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x28, // FHD: Single_Segment=1, Reserved_Bit=1, 1-byte FCS
+            0x05, // FCS = 5
+            0x29, 0x00, 0x00, // Last raw block of length 5
+        ];
+        reserved_frame.extend_from_slice(b"hello");
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &reserved_frame,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert!(matches!(err, IngestError::Decompress(_)), "got: {err}");
+        assert!(err.to_string().contains("reserved"), "got: {err}");
+
+        // FCS mismatch: non-single-segment frame with 1 KiB window declares 4-byte FCS of 0, 4, or
+        // 10 bytes while the raw block emits 5 bytes.
+        for declared in [0u32, 4, 10] {
+            let mut mismatch = vec![
+                0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+                0x80, // FHD: Single_Segment=0, FCS_Flag=2 (4-byte FCS), no checksum
+                0x00, // Window_Descriptor: 1 KiB
+            ];
+            mismatch.extend_from_slice(&declared.to_le_bytes());
+            mismatch.extend_from_slice(&[0x29, 0x00, 0x00]); // Last raw block of length 5
+            mismatch.extend_from_slice(b"hello");
+            let err = dec
+                .decompress(
+                    Compression::Zstd,
+                    &mismatch,
+                    DEFAULT_MAX_BODY_BYTES,
+                    DEFAULT_MAX_BODY_BYTES,
+                    DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+                )
+                .unwrap_err();
+            assert!(matches!(err, IngestError::Decompress(_)), "got: {err}");
+            assert!(
+                err.to_string().contains("content size mismatch"),
+                "declared={declared}, got: {err}"
+            );
+        }
     }
 }
