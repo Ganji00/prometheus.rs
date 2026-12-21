@@ -17,9 +17,14 @@
 //! [`prometheus_schema`], preserving exact IEEE-754 `STALE_NAN` bit patterns across Vortex
 //! encodings.
 
+mod merge;
 mod reader;
 mod writer;
 
+pub use merge::{
+    merge_overlapping_batches, merge_overlapping_buffers, merge_overlapping_files,
+    merge_overlapping_files_to_bytes,
+};
 pub use reader::{open_vortex_buffer, open_vortex_file, read_all_batches};
 pub use vortex::buffer::ByteBuffer;
 pub use vortex::error::VortexError;

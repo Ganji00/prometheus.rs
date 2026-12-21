@@ -1,0 +1,692 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! K-way overlapping chunk merge and timestamp deduplication for `chunk_hot_variant_v1` batches
+//! and `.vortex` files.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
+use arrow_array::{
+    Array, ArrayRef, Float64Array, ListArray, NullArray, RecordBatch, StringViewArray, StructArray,
+    TimestampMillisecondArray, UInt64Array,
+};
+use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use prometheus_schema::{
+    BuiltBatch, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID,
+    ColumnBounds, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_LAYOUT, META_SCHEMA_VERSION,
+    SCHEMA_VERSION, Sample, sample_struct_fields, validate_schema,
+};
+use vortex::buffer::ByteBuffer;
+use vortex::session::VortexSession;
+
+use crate::{
+    CompressionPreset, Error, Result, open_vortex_buffer, open_vortex_file, read_all_batches,
+    write_vortex_bytes, write_vortex_file,
+};
+
+/// Typed column views into one validated, non-empty `chunk_hot_variant_v1` [`RecordBatch`].
+struct BatchView<'a> {
+    names: &'a StringViewArray,
+    series_ids: &'a [u64],
+    min_ts: &'a [i64],
+    labels_arr: &'a dyn Array,
+    /// Optional `typed_value` struct of shredded hot labels (absent when `hot_labels` is empty).
+    typed_struct: Option<&'a StructArray>,
+    /// Per-hot-label `(parent_struct, typed_value_str)` in schema sort-key order.
+    hot_cols: Vec<(&'a StructArray, &'a StringViewArray)>,
+    sample_offsets: &'a [i32],
+    sample_ts: &'a [i64],
+    sample_vals: &'a [f64],
+    num_rows: usize,
+}
+
+impl<'a> BatchView<'a> {
+    fn try_new(batch: &'a RecordBatch, hot_labels: &[String], batch_idx: usize) -> Result<Self> {
+        let names = batch
+            .column_by_name(COL_NAME)
+            .ok_or_else(|| Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_NAME}`")))?
+            .as_string_view();
+        let series_ids_arr = batch
+            .column_by_name(COL_SERIES_ID)
+            .ok_or_else(|| {
+                Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_SERIES_ID}`"))
+            })?
+            .as_primitive::<UInt64Type>();
+        let min_ts_arr = batch
+            .column_by_name(COL_MIN_TS)
+            .ok_or_else(|| {
+                Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_MIN_TS}`"))
+            })?
+            .as_primitive::<TimestampMillisecondType>();
+        let max_ts_arr = batch
+            .column_by_name(COL_MAX_TS)
+            .ok_or_else(|| {
+                Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_MAX_TS}`"))
+            })?
+            .as_primitive::<TimestampMillisecondType>();
+        let labels_col = batch.column_by_name(COL_LABELS).ok_or_else(|| {
+            Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_LABELS}`"))
+        })?;
+        let samples_list = batch
+            .column_by_name(COL_SAMPLES)
+            .ok_or_else(|| {
+                Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_SAMPLES}`"))
+            })?
+            .as_list::<i32>();
+
+        if names.null_count() > 0
+            || series_ids_arr.null_count() > 0
+            || min_ts_arr.null_count() > 0
+            || max_ts_arr.null_count() > 0
+            || labels_col.null_count() > 0
+            || samples_list.null_count() > 0
+        {
+            return Err(Error::InvalidMerge(format!(
+                "batch {batch_idx} contains unexpected nulls in non-nullable core columns"
+            )));
+        }
+
+        let labels_struct = labels_col.as_struct();
+        let (typed_struct, hot_cols) = if hot_labels.is_empty() {
+            (None, Vec::new())
+        } else {
+            let typed = labels_struct
+                .column_by_name("typed_value")
+                .ok_or_else(|| {
+                    Error::InvalidMerge(format!(
+                        "batch {batch_idx} `labels` missing shredded `typed_value` struct"
+                    ))
+                })?
+                .as_struct();
+            let mut cols = Vec::with_capacity(hot_labels.len());
+            for key in hot_labels {
+                let hot_struct = typed
+                    .column_by_name(key)
+                    .ok_or_else(|| {
+                        Error::InvalidMerge(format!(
+                            "batch {batch_idx} `labels.typed_value` missing hot label `{key}`"
+                        ))
+                    })?
+                    .as_struct();
+                // Fail closed if a shredded hot label carries a non-string Variant fallback value
+                // instead of `typed_value: Utf8View`, since canonical sort order compares strings.
+                if let Some(fallback) = hot_struct.column_by_name("value")
+                    && fallback.null_count() != fallback.len()
+                {
+                    return Err(Error::InvalidMerge(format!(
+                        "batch {batch_idx} hot label `{key}` has non-null binary fallback value"
+                    )));
+                }
+                let sv = hot_struct
+                    .column_by_name("typed_value")
+                    .ok_or_else(|| {
+                        Error::InvalidMerge(format!(
+                            "batch {batch_idx} hot label `{key}` missing `typed_value`"
+                        ))
+                    })?
+                    .as_string_view();
+                cols.push((hot_struct, sv));
+            }
+            (Some(typed), cols)
+        };
+
+        let sample_struct = samples_list.values().as_struct();
+        if sample_struct.null_count() > 0
+            || sample_struct.column(0).null_count() > 0
+            || sample_struct.column(1).null_count() > 0
+        {
+            return Err(Error::InvalidMerge(format!(
+                "batch {batch_idx} contains null sample structs or fields"
+            )));
+        }
+        let sample_ts = sample_struct
+            .column(0)
+            .as_primitive::<TimestampMillisecondType>()
+            .values()
+            .as_ref();
+        let sample_vals = sample_struct
+            .column(1)
+            .as_primitive::<Float64Type>()
+            .values()
+            .as_ref();
+        let sample_offsets = samples_list.value_offsets();
+
+        let view = Self {
+            names,
+            series_ids: series_ids_arr.values().as_ref(),
+            min_ts: min_ts_arr.values().as_ref(),
+            labels_arr: labels_col.as_ref(),
+            typed_struct,
+            hot_cols,
+            sample_offsets,
+            sample_ts,
+            sample_vals,
+            num_rows: batch.num_rows(),
+        };
+        view.validate_sorted_and_non_empty(batch_idx)?;
+        Ok(view)
+    }
+
+    #[inline]
+    fn name(&self, row: usize) -> &'a str {
+        self.names.value(row)
+    }
+
+    #[inline]
+    fn hot_value(&self, row: usize, hot_idx: usize) -> Option<&'a str> {
+        let typed = self.typed_struct?;
+        if typed.is_null(row) {
+            return None;
+        }
+        let (hot_struct, sv) = self.hot_cols[hot_idx];
+        if hot_struct.is_null(row) || sv.is_null(row) {
+            None
+        } else {
+            Some(sv.value(row))
+        }
+    }
+
+    #[inline]
+    fn cmp_series_key(&self, row: usize, other: &Self, other_row: usize) -> Ordering {
+        self.name(row)
+            .cmp(other.name(other_row))
+            .then_with(|| {
+                for i in 0..self.hot_cols.len() {
+                    let ord = self.hot_value(row, i).cmp(&other.hot_value(other_row, i));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                Ordering::Equal
+            })
+            .then_with(|| self.series_ids[row].cmp(&other.series_ids[other_row]))
+    }
+
+    #[inline]
+    fn cmp_row_key(&self, row: usize, other: &Self, other_row: usize) -> Ordering {
+        self.cmp_series_key(row, other, other_row)
+            .then_with(|| self.min_ts[row].cmp(&other.min_ts[other_row]))
+    }
+
+    #[inline]
+    fn sample_slice(&self, row: usize) -> (&'a [i64], &'a [f64]) {
+        let start = self.sample_offsets[row] as usize;
+        let end = self.sample_offsets[row + 1] as usize;
+        (&self.sample_ts[start..end], &self.sample_vals[start..end])
+    }
+
+    fn validate_sorted_and_non_empty(&self, batch_idx: usize) -> Result<()> {
+        for row in 0..self.num_rows {
+            if self.name(row).is_empty() {
+                return Err(Error::InvalidMerge(format!(
+                    "batch {batch_idx} row {row} has empty `{COL_NAME}`"
+                )));
+            }
+            let start = self.sample_offsets[row];
+            let end = self.sample_offsets[row + 1];
+            if start < 0 || end <= start {
+                return Err(Error::InvalidMerge(format!(
+                    "batch {batch_idx} row {row} must contain at least one sample"
+                )));
+            }
+            if row > 0 && self.cmp_row_key(row - 1, self, row) == Ordering::Greater {
+                return Err(Error::InvalidMerge(format!(
+                    "batch {batch_idx} is not in canonical sort order at row {row}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Min-heap cursor referencing `(batch_idx, row)` inside `views`.
+struct HeapCursor<'a> {
+    views: &'a [BatchView<'a>],
+    batch_idx: usize,
+    row: usize,
+}
+
+impl PartialEq for HeapCursor<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for HeapCursor<'_> {}
+
+impl PartialOrd for HeapCursor<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapCursor<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reversed for `BinaryHeap` (max-heap -> min-heap on canonical key, then batch index).
+        let ord = self.views[self.batch_idx]
+            .cmp_row_key(self.row, &self.views[other.batch_idx], other.row)
+            .then_with(|| self.batch_idx.cmp(&other.batch_idx))
+            .then_with(|| self.row.cmp(&other.row));
+        ord.reverse()
+    }
+}
+
+/// Merges sorted `chunk_hot_variant_v1` Arrow [`RecordBatch`]es into one canonically sorted
+/// [`BuiltBatch`], coalescing overlapping chunks per series and deduplicating equal timestamps.
+///
+/// Inputs must share the exact same validated `chunk_hot_variant_v1` schema (fields, hot labels,
+/// and metadata) and each batch must already be in canonical sort order
+/// `(__name__ ASC, [hot_labels ASC], series_id ASC, min_ts ASC)`.
+///
+/// When two chunks for the same series contain identical timestamps, the sample from the later
+/// input batch (or later row within the same batch) wins, preserving exact IEEE-754 `STALE_NAN`
+/// bit patterns. Label rows are copied directly from the input `ParquetVariant` arrays via Arrow
+/// `interleave` without decoding or re-shredding residual labels.
+///
+/// If `max_samples_per_chunk` is `Some(cap)`, merged series exceeding `cap` samples are split into
+/// chronological chunk rows of at most `cap` samples.
+pub fn merge_overlapping_batches(
+    batches: &[RecordBatch],
+    max_samples_per_chunk: Option<usize>,
+) -> Result<BuiltBatch> {
+    if batches.is_empty() {
+        return Err(Error::InvalidMerge(
+            "at least one batch is required".to_owned(),
+        ));
+    }
+    if max_samples_per_chunk == Some(0) {
+        return Err(Error::InvalidMerge(
+            "max_samples_per_chunk must be greater than 0".to_owned(),
+        ));
+    }
+
+    let target_schema = batches[0].schema();
+    let hot_labels = validate_schema(target_schema.as_ref())?;
+    for (idx, batch) in batches.iter().enumerate().skip(1) {
+        let schema = batch.schema();
+        let hot = validate_schema(schema.as_ref())?;
+        if hot != hot_labels {
+            return Err(Error::InvalidMerge(format!(
+                "batch {idx} hot labels {hot:?} do not match target {hot_labels:?}"
+            )));
+        }
+        if schema.fields() != target_schema.fields() {
+            return Err(Error::InvalidMerge(format!(
+                "batch {idx} Arrow schema fields do not match target schema"
+            )));
+        }
+        if schema.metadata() != target_schema.metadata() {
+            return Err(Error::InvalidMerge(format!(
+                "batch {idx} Arrow schema metadata {:?} do not match target {:?}",
+                schema.metadata(),
+                target_schema.metadata()
+            )));
+        }
+    }
+
+    let mut views = Vec::with_capacity(batches.len());
+    for (idx, batch) in batches.iter().enumerate() {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        views.push(BatchView::try_new(batch, &hot_labels, idx)?);
+    }
+
+    if views.is_empty() {
+        return Ok(empty_built_batch(target_schema, &hot_labels));
+    }
+
+    let estimated_rows: usize = views.iter().map(|v| v.num_rows).sum();
+    let estimated_samples: usize = views.iter().map(|v| v.sample_ts.len()).sum();
+
+    let mut heap = BinaryHeap::with_capacity(views.len());
+    for batch_idx in 0..views.len() {
+        heap.push(HeapCursor {
+            views: &views,
+            batch_idx,
+            row: 0,
+        });
+    }
+
+    let mut row_sources: Vec<(usize, usize)> = Vec::with_capacity(estimated_rows);
+    let mut out_series_ids: Vec<u64> = Vec::with_capacity(estimated_rows);
+    let mut out_min_ts: Vec<i64> = Vec::with_capacity(estimated_rows);
+    let mut out_max_ts: Vec<i64> = Vec::with_capacity(estimated_rows);
+    let mut out_sample_ts: Vec<i64> = Vec::with_capacity(estimated_samples);
+    let mut out_sample_vals: Vec<f64> = Vec::with_capacity(estimated_samples);
+    let mut out_offsets: Vec<i32> = Vec::with_capacity(estimated_rows + 1);
+    out_offsets.push(0);
+
+    let mut metric_names: Vec<String> = Vec::new();
+    let mut hot_bounds: Vec<Option<ColumnBounds>> = vec![None; hot_labels.len()];
+    let mut file_min_ts = i64::MAX;
+    let mut file_max_ts = i64::MIN;
+
+    let mut matching_chunks: Vec<(usize, usize)> = Vec::new();
+    let mut series_samples: Vec<Sample> = Vec::new();
+
+    while let Some(first) = heap.pop() {
+        let rep_batch = first.batch_idx;
+        let rep_row = first.row;
+
+        matching_chunks.clear();
+        matching_chunks.push((rep_batch, rep_row));
+        if rep_row + 1 < views[rep_batch].num_rows {
+            heap.push(HeapCursor {
+                views: &views,
+                batch_idx: rep_batch,
+                row: rep_row + 1,
+            });
+        }
+
+        // Drain every chunk belonging to this same series across all inputs.
+        while let Some(top) = heap.peek() {
+            if views[top.batch_idx].cmp_series_key(top.row, &views[rep_batch], rep_row)
+                != Ordering::Equal
+            {
+                break;
+            }
+            let next = heap.pop().expect("peeked element exists");
+            matching_chunks.push((next.batch_idx, next.row));
+            if next.row + 1 < views[next.batch_idx].num_rows {
+                heap.push(HeapCursor {
+                    views: &views,
+                    batch_idx: next.batch_idx,
+                    row: next.row + 1,
+                });
+            }
+        }
+
+        // Process chunks in input precedence order `(batch_idx, row)` so a later input always
+        // overwrites an earlier input on equal timestamps during stable deduplication.
+        if matching_chunks.len() > 1 {
+            matching_chunks.sort_unstable();
+        }
+
+        series_samples.clear();
+        for &(b_idx, r_idx) in &matching_chunks {
+            let (ts, vals) = views[b_idx].sample_slice(r_idx);
+            series_samples.extend(ts.iter().zip(vals.iter()).map(|(&t, &v)| Sample::new(t, v)));
+        }
+        sort_and_dedup_keep_last(&mut series_samples);
+
+        // Use the latest matching chunk row as the representative source for labels and name.
+        let &(src_batch, src_row) = matching_chunks
+            .last()
+            .expect("matching_chunks is non-empty");
+        let src_view = &views[src_batch];
+        let name = src_view.name(src_row);
+        if metric_names.last().map(String::as_str) != Some(name) {
+            metric_names.push(name.to_owned());
+        }
+        for (i, bounds) in hot_bounds.iter_mut().enumerate() {
+            if let Some(val) = src_view.hot_value(src_row, i)
+                && !val.is_empty()
+            {
+                match bounds {
+                    Some(b) => b.observe(val),
+                    None => *bounds = Some(ColumnBounds::single(val)),
+                }
+            }
+        }
+
+        let sid = src_view.series_ids[src_row];
+        let total = series_samples.len();
+        let cap = max_samples_per_chunk.unwrap_or(total);
+
+        file_min_ts = file_min_ts.min(series_samples[0].timestamp_ms);
+        file_max_ts = file_max_ts.max(series_samples[total - 1].timestamp_ms);
+
+        for chunk in series_samples.chunks(cap) {
+            row_sources.push((src_batch, src_row));
+            out_series_ids.push(sid);
+            out_min_ts.push(chunk[0].timestamp_ms);
+            out_max_ts.push(chunk[chunk.len() - 1].timestamp_ms);
+            out_sample_ts.extend(chunk.iter().map(|s| s.timestamp_ms));
+            out_sample_vals.extend(chunk.iter().map(|s| s.value));
+            let next_offset = i32::try_from(out_sample_ts.len()).map_err(|_| {
+                prometheus_schema::Error::InvalidData(
+                    "total samples in merged batch exceed i32::MAX".to_owned(),
+                )
+            })?;
+            out_offsets.push(next_offset);
+        }
+    }
+
+    let num_rows = row_sources.len();
+    let sample_count = out_sample_ts.len() as u64;
+
+    let name_arrays: Vec<&dyn Array> = views.iter().map(|v| v.names as &dyn Array).collect();
+    let label_arrays: Vec<&dyn Array> = views.iter().map(|v| v.labels_arr).collect();
+    let names_col = arrow_select::interleave::interleave(&name_arrays, &row_sources)?;
+    let labels_col = arrow_select::interleave::interleave(&label_arrays, &row_sources)?;
+
+    let sample_item_field = Arc::new(Field::new(
+        "item",
+        DataType::Struct(sample_struct_fields()),
+        false,
+    ));
+    let sample_struct = StructArray::try_new(
+        sample_struct_fields(),
+        vec![
+            Arc::new(TimestampMillisecondArray::from(out_sample_ts)) as ArrayRef,
+            Arc::new(Float64Array::from(out_sample_vals)) as ArrayRef,
+        ],
+        None,
+    )?;
+    let samples_col = ListArray::try_new(
+        sample_item_field,
+        OffsetBuffer::new(ScalarBuffer::from(out_offsets)),
+        Arc::new(sample_struct),
+        None,
+    )?;
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&target_schema),
+        vec![
+            names_col,
+            Arc::new(UInt64Array::from(out_series_ids)),
+            Arc::new(TimestampMillisecondArray::from(out_min_ts)),
+            Arc::new(TimestampMillisecondArray::from(out_max_ts)),
+            labels_col,
+            Arc::new(samples_col),
+            Arc::new(NullArray::new(num_rows)),
+        ],
+    )?;
+
+    let meta = build_file_meta(
+        target_schema.as_ref(),
+        &hot_labels,
+        file_min_ts,
+        file_max_ts,
+        num_rows as u64,
+        sample_count,
+        metric_names,
+        hot_bounds,
+    );
+
+    Ok(BuiltBatch { batch, meta })
+}
+
+/// Merges overlapping `.vortex` buffers into one canonically sorted `.vortex` buffer and
+/// finalized [`FileMeta`] (with `size_bytes` populated).
+///
+/// Later buffers in `buffers` win when two inputs contain the same `(series_id, timestamp_ms)`.
+pub async fn merge_overlapping_buffers(
+    session: &VortexSession,
+    buffers: &[(ByteBuffer, SchemaRef)],
+    max_samples_per_chunk: Option<usize>,
+    preset: CompressionPreset,
+) -> Result<(ByteBuffer, FileMeta)> {
+    if buffers.is_empty() {
+        return Err(Error::InvalidMerge(
+            "at least one buffer is required".to_owned(),
+        ));
+    }
+
+    let mut all_batches = Vec::with_capacity(buffers.len());
+    for (bytes, schema) in buffers {
+        let file = open_vortex_buffer(session, bytes.clone())?;
+        let batches = read_all_batches(&file, schema.as_ref()).await?;
+        if batches.is_empty() {
+            all_batches.push(RecordBatch::new_empty(Arc::clone(schema)));
+        } else {
+            all_batches.extend(batches);
+        }
+    }
+
+    let built = merge_overlapping_batches(&all_batches, max_samples_per_chunk)?;
+    write_vortex_bytes(session, &built, preset).await
+}
+
+/// Reads and merges overlapping local `.vortex` files into an in-memory `.vortex` [`ByteBuffer`]
+/// and finalized [`FileMeta`] (suitable for uploading directly to object storage).
+///
+/// Later files in `inputs` win when two files contain the same `(series_id, timestamp_ms)`.
+pub async fn merge_overlapping_files_to_bytes<P: AsRef<Path>>(
+    session: &VortexSession,
+    inputs: &[P],
+    schema: &Schema,
+    max_samples_per_chunk: Option<usize>,
+    preset: CompressionPreset,
+) -> Result<(ByteBuffer, FileMeta)> {
+    let built = load_and_merge_files(session, inputs, schema, max_samples_per_chunk).await?;
+    write_vortex_bytes(session, &built, preset).await
+}
+
+/// Reads and merges overlapping local `.vortex` files and atomically writes the merged output to
+/// `output_path`, returning the finalized [`FileMeta`] with `size_bytes` populated.
+///
+/// Later files in `inputs` win when two files contain the same `(series_id, timestamp_ms)`.
+pub async fn merge_overlapping_files<P: AsRef<Path>>(
+    session: &VortexSession,
+    inputs: &[P],
+    schema: &Schema,
+    output_path: impl AsRef<Path>,
+    max_samples_per_chunk: Option<usize>,
+    preset: CompressionPreset,
+) -> Result<FileMeta> {
+    let built = load_and_merge_files(session, inputs, schema, max_samples_per_chunk).await?;
+    write_vortex_file(session, output_path, &built, preset).await
+}
+
+async fn load_and_merge_files<P: AsRef<Path>>(
+    session: &VortexSession,
+    inputs: &[P],
+    schema: &Schema,
+    max_samples_per_chunk: Option<usize>,
+) -> Result<BuiltBatch> {
+    if inputs.is_empty() {
+        return Err(Error::InvalidMerge(
+            "at least one input file is required".to_owned(),
+        ));
+    }
+    validate_schema(schema)?;
+    let schema_ref = Arc::new(schema.clone());
+
+    let mut all_batches = Vec::with_capacity(inputs.len());
+    for path in inputs {
+        let file = open_vortex_file(session, path).await?;
+        let batches = read_all_batches(&file, schema).await?;
+        if batches.is_empty() {
+            all_batches.push(RecordBatch::new_empty(Arc::clone(&schema_ref)));
+        } else {
+            all_batches.extend(batches);
+        }
+    }
+
+    merge_overlapping_batches(&all_batches, max_samples_per_chunk)
+}
+
+/// Sorts `samples` by ascending `timestamp_ms`, keeping the last sample on duplicate timestamps.
+fn sort_and_dedup_keep_last(samples: &mut Vec<Sample>) {
+    // Fast path: non-overlapping chronological chunks are already strictly increasing.
+    if samples.is_sorted_by(|a, b| a.timestamp_ms < b.timestamp_ms) {
+        return;
+    }
+    // Stable sort preserves input order for equal timestamps so the last input wins.
+    samples.sort_by_key(|s| s.timestamp_ms);
+    let mut write = 0;
+    for read in 0..samples.len() {
+        if write > 0 && samples[write - 1].timestamp_ms == samples[read].timestamp_ms {
+            samples[write - 1] = samples[read];
+        } else {
+            samples[write] = samples[read];
+            write += 1;
+        }
+    }
+    samples.truncate(write);
+}
+
+fn empty_built_batch(schema: SchemaRef, hot_labels: &[String]) -> BuiltBatch {
+    let meta = build_file_meta(
+        schema.as_ref(),
+        hot_labels,
+        0,
+        0,
+        0,
+        0,
+        Vec::new(),
+        vec![None; hot_labels.len()],
+    );
+    BuiltBatch {
+        batch: RecordBatch::new_empty(schema),
+        meta,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_file_meta(
+    schema: &Schema,
+    hot_labels: &[String],
+    min_ts: i64,
+    max_ts: i64,
+    row_count: u64,
+    sample_count: u64,
+    metric_names: Vec<String>,
+    hot_bounds: Vec<Option<ColumnBounds>>,
+) -> FileMeta {
+    let schema_version = schema
+        .metadata()
+        .get(META_SCHEMA_VERSION)
+        .cloned()
+        .unwrap_or_else(|| SCHEMA_VERSION.to_owned());
+    let layout = schema
+        .metadata()
+        .get(META_LAYOUT)
+        .cloned()
+        .unwrap_or_else(|| LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned());
+    let hot_label_bounds: BTreeMap<String, ColumnBounds> = hot_labels
+        .iter()
+        .zip(hot_bounds)
+        .filter_map(|(label, bounds)| Some((label.clone(), bounds?)))
+        .collect();
+    FileMeta {
+        min_ts: if row_count == 0 { 0 } else { min_ts },
+        max_ts: if row_count == 0 { 0 } else { max_ts },
+        row_count,
+        sample_count,
+        size_bytes: 0,
+        metric_names,
+        hot_label_bounds,
+        schema_version,
+        layout,
+        hot_labels: hot_labels.to_vec(),
+    }
+}

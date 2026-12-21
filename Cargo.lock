@@ -3116,6 +3116,7 @@ name = "prometheus-vortex"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "arrow-select",
  "parquet-variant",
