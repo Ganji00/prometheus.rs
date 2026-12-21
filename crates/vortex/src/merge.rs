@@ -429,6 +429,11 @@ impl Ord for HeapCursor<'_> {
 ///
 /// If `max_samples_per_chunk` is `Some(cap)`, merged series exceeding `cap` samples are split into
 /// chronological chunk rows of at most `cap` samples.
+///
+/// Intended for small, bounded local merges (such as coalescing 10s WAL parts into a 1m/5m L0
+/// file). All inputs stay in memory simultaneously and the merged output is materialized as a
+/// single [`RecordBatch`], which cannot exceed `i32::MAX` total samples because `samples` uses a
+/// 32-bit Arrow `ListArray`.
 pub fn merge_overlapping_batches(
     batches: &[RecordBatch],
     max_samples_per_chunk: Option<usize>,
@@ -704,6 +709,10 @@ fn merge_batches_with_groups(
 /// finalized [`FileMeta`] (with `size_bytes` populated).
 ///
 /// Later buffers in `buffers` win when two inputs contain the same `(series_id, timestamp_ms)`.
+///
+/// All decoded input batches are held in memory at once and combined into a single output batch
+/// (at most `i32::MAX` total samples), targeting small local merges rather than streaming
+/// bounded-memory compaction.
 pub async fn merge_overlapping_buffers(
     session: &VortexSession,
     buffers: &[(ByteBuffer, SchemaRef)],
@@ -757,6 +766,10 @@ pub async fn merge_overlapping_buffers(
 /// and finalized [`FileMeta`] (suitable for uploading directly to object storage).
 ///
 /// Later files in `inputs` win when two files contain the same `(series_id, timestamp_ms)`.
+///
+/// All decoded input files are held in memory at once and combined into a single output batch (at
+/// most `i32::MAX` total samples), targeting small local merges rather than streaming
+/// bounded-memory compaction.
 pub async fn merge_overlapping_files_to_bytes<P: AsRef<Path>>(
     session: &VortexSession,
     inputs: &[P],
@@ -772,6 +785,10 @@ pub async fn merge_overlapping_files_to_bytes<P: AsRef<Path>>(
 /// `output_path`, returning the finalized [`FileMeta`] with `size_bytes` populated.
 ///
 /// Later files in `inputs` win when two files contain the same `(series_id, timestamp_ms)`.
+///
+/// All decoded input files are held in memory at once and combined into a single output batch (at
+/// most `i32::MAX` total samples), targeting small local merges rather than streaming
+/// bounded-memory compaction.
 pub async fn merge_overlapping_files<P: AsRef<Path>>(
     session: &VortexSession,
     inputs: &[P],
