@@ -20,7 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
-use arrow_array::{Array, RecordBatch, StringViewArray, StructArray, UInt32Array};
+use arrow_array::{
+    Array, ArrayRef, BinaryViewArray, RecordBatch, StringViewArray, StructArray, UInt32Array,
+    UInt64Array,
+};
 use arrow_schema::{DataType, Field, Fields, Schema};
 use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
@@ -863,4 +866,306 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
         .await,
         "file 0 is not in canonical sort order across chunk boundary",
     );
+}
+
+#[test]
+fn merge_overlapping_batches_single_batch_multi_chunk_and_precedence() {
+    let split_cfg = SchemaConfig::default()
+        .with_max_samples_per_chunk(Some(2))
+        .unwrap();
+    let pre_split = build_batch(
+        &split_cfg,
+        &[(
+            "up",
+            &[("job", "api")],
+            &[(100, 1.0), (200, 2.0), (300, 3.0), (400, 4.0), (500, 5.0)],
+        )],
+    );
+    assert_eq!(pre_split.batch.num_rows(), 3);
+    let coalesced = merge_overlapping_batches(&[pre_split.batch], None).unwrap();
+    let rows = decode_rows(&coalesced.batch);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].samples.len(), 5);
+    assert_eq!(rows[0].min_ts, 100);
+    assert_eq!(rows[0].max_ts, 500);
+
+    // Overlapping same-series rows with equal `min_ts` inside one batch: later row wins.
+    let cfg = SchemaConfig::default();
+    let schema = hot_variant_schema(&cfg);
+    let r0 = build_batch(
+        &cfg,
+        &[("up", &[("job", "api")], &[(1_000, 1.0), (2_000, 2.0)])],
+    );
+    let r1 = build_batch(
+        &cfg,
+        &[("up", &[("job", "api")], &[(1_000, 10.0), (3_000, 3.0)])],
+    );
+    let combined = arrow_select::concat::concat_batches(&schema, &[r0.batch, r1.batch]).unwrap();
+    let merged = merge_overlapping_batches(&[combined], None).unwrap();
+    let rows = decode_rows(&merged.batch);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].samples,
+        vec![
+            (1_000, 10.0f64.to_bits()),
+            (2_000, 2.0f64.to_bits()),
+            (3_000, 3.0f64.to_bits()),
+        ]
+    );
+
+    // Decreasing `min_ts` for the same series inside one batch is rejected.
+    let hi = build_batch(&cfg, &[("up", &[("job", "api")], &[(2_000, 2.0)])]);
+    let lo = build_batch(&cfg, &[("up", &[("job", "api")], &[(1_000, 1.0)])]);
+    let unsorted = arrow_select::concat::concat_batches(&schema, &[hi.batch, lo.batch]).unwrap();
+    assert_invalid_merge(
+        merge_overlapping_batches(&[unsorted], None),
+        "canonical sort order",
+    );
+}
+
+fn replace_column(batch: &RecordBatch, name: &str, new_col: ArrayRef) -> RecordBatch {
+    let idx = batch.schema().index_of(name).unwrap();
+    let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
+    cols[idx] = new_col;
+    RecordBatch::try_new(batch.schema(), cols).unwrap()
+}
+
+fn replace_hot_typed_value(
+    batch: &RecordBatch,
+    hot_key: &str,
+    values: &[Option<&str>],
+) -> RecordBatch {
+    let labels = batch.column_by_name(COL_LABELS).unwrap().as_struct();
+    let batch_schema = batch.schema();
+    let DataType::Struct(label_fields) = batch_schema
+        .field_with_name(COL_LABELS)
+        .unwrap()
+        .data_type()
+    else {
+        panic!("labels must be struct");
+    };
+    let typed_idx = label_fields.find("typed_value").unwrap().0;
+    let typed = labels.column(typed_idx).as_struct();
+    let DataType::Struct(typed_fields) = label_fields[typed_idx].data_type() else {
+        panic!("typed_value must be struct");
+    };
+    let hot_idx = typed_fields.find(hot_key).unwrap().0;
+    let hot = typed.column(hot_idx).as_struct();
+    let DataType::Struct(hot_fields) = typed_fields[hot_idx].data_type() else {
+        panic!("hot struct");
+    };
+    let tv_idx = hot_fields.find("typed_value").unwrap().0;
+    let mut hot_cols: Vec<ArrayRef> = hot.columns().to_vec();
+    hot_cols[tv_idx] = Arc::new(StringViewArray::from(values.to_vec()));
+    let mut typed_cols: Vec<ArrayRef> = typed.columns().to_vec();
+    typed_cols[hot_idx] =
+        Arc::new(StructArray::try_new(hot_fields.clone(), hot_cols, None).unwrap());
+    let mut label_cols: Vec<ArrayRef> = labels.columns().to_vec();
+    label_cols[typed_idx] =
+        Arc::new(StructArray::try_new(typed_fields.clone(), typed_cols, None).unwrap());
+    let new_labels = StructArray::try_new(label_fields.clone(), label_cols, None).unwrap();
+    replace_column(batch, COL_LABELS, Arc::new(new_labels))
+}
+
+#[test]
+fn merge_overlapping_batches_sort_key_branches_and_empty_hot_string() {
+    let cfg = SchemaConfig::new(["pod", "job"]).unwrap();
+    let p0 = build_batch(
+        &cfg,
+        &[
+            ("a_metric", &[("pod", "p-1"), ("job", "z")], &[(1_000, 1.0)]),
+            ("b_metric", &[("job", "a")], &[(1_000, 2.0)]),
+            (
+                "b_metric",
+                &[("pod", "p-1"), ("job", "b"), ("handler", "/alpha")],
+                &[(1_000, 3.0)],
+            ),
+        ],
+    );
+    let p1 = build_batch(
+        &cfg,
+        &[
+            ("b_metric", &[("pod", "p-2"), ("job", "a")], &[(1_000, 4.0)]),
+            (
+                "b_metric",
+                &[("pod", "p-1"), ("job", "b"), ("handler", "/beta")],
+                &[(1_000, 5.0)],
+            ),
+        ],
+    );
+    let merged = merge_overlapping_batches(&[p0.batch, p1.batch], None).unwrap();
+    let expected = build_batch(
+        &cfg,
+        &[
+            ("a_metric", &[("pod", "p-1"), ("job", "z")], &[(1_000, 1.0)]),
+            ("b_metric", &[("job", "a")], &[(1_000, 2.0)]),
+            (
+                "b_metric",
+                &[("pod", "p-1"), ("job", "b"), ("handler", "/alpha")],
+                &[(1_000, 3.0)],
+            ),
+            (
+                "b_metric",
+                &[("pod", "p-1"), ("job", "b"), ("handler", "/beta")],
+                &[(1_000, 5.0)],
+            ),
+            ("b_metric", &[("pod", "p-2"), ("job", "a")], &[(1_000, 4.0)]),
+        ],
+    );
+    assert_eq!(decode_rows(&merged.batch), decode_rows(&expected.batch));
+    assert_eq!(merged.meta, expected.meta);
+    assert_eq!(merged.meta.hot_label_bounds["job"].min, "a");
+    assert_eq!(merged.meta.hot_label_bounds["job"].max, "z");
+    assert_eq!(merged.meta.hot_label_bounds["pod"].min, "p-1");
+    assert_eq!(merged.meta.hot_label_bounds["pod"].max, "p-2");
+
+    // Unsorted hot label (`pod="p-2"` before `pod="p-1"`) and unsorted `series_id` are rejected.
+    let schema = hot_variant_schema(&cfg);
+    let hi_pod = build_batch(&cfg, &[("up", &[("pod", "p-2")], &[(1_000, 1.0)])]);
+    let lo_pod = build_batch(&cfg, &[("up", &[("pod", "p-1")], &[(1_000, 2.0)])]);
+    let bad_pod =
+        arrow_select::concat::concat_batches(&schema, &[hi_pod.batch.clone(), lo_pod.batch])
+            .unwrap();
+    assert_invalid_merge(
+        merge_overlapping_batches(&[bad_pod], None),
+        "canonical sort order",
+    );
+
+    let hi_sid = replace_column(
+        &hi_pod.batch,
+        COL_SERIES_ID,
+        Arc::new(UInt64Array::from(vec![9u64])),
+    );
+    let lo_sid = replace_column(
+        &hi_pod.batch,
+        COL_SERIES_ID,
+        Arc::new(UInt64Array::from(vec![1u64])),
+    );
+    let bad_sid = arrow_select::concat::concat_batches(&schema, &[hi_sid, lo_sid]).unwrap();
+    assert_invalid_merge(
+        merge_overlapping_batches(&[bad_sid], None),
+        "canonical sort order",
+    );
+
+    // Non-null empty string `Some("")` in a hot label is treated as absent (`None`).
+    let null_pod = build_batch(&cfg, &[("up", &[("job", "api")], &[(2_000, 2.0)])]).batch;
+    let empty_str_pod_base = build_batch(&cfg, &[("up", &[("job", "api")], &[(1_000, 1.0)])]).batch;
+    let empty_str_pod = replace_hot_typed_value(&empty_str_pod_base, "pod", &[Some("")]);
+    // `""` before `null` in one batch is accepted and coalesced into one series; `pod` stays absent from bounds.
+    let both_one_batch =
+        arrow_select::concat::concat_batches(&schema, &[empty_str_pod.clone(), null_pod.clone()])
+            .unwrap();
+    let merged_empty = merge_overlapping_batches(&[both_one_batch], None).unwrap();
+    assert_eq!(merged_empty.meta.row_count, 1);
+    assert_eq!(merged_empty.meta.sample_count, 2);
+    assert!(!merged_empty.meta.hot_label_bounds.contains_key("pod"));
+
+    // Separate batches with `Some("")` and `None` coalesce as well.
+    let merged_sep = merge_overlapping_batches(&[empty_str_pod, null_pod], None).unwrap();
+    assert_eq!(merged_sep.meta.row_count, 1);
+    assert_eq!(merged_sep.meta.sample_count, 2);
+}
+
+#[test]
+fn merge_overlapping_batches_nan_overwrite_and_residual_label_collision() {
+    use parquet_variant::VariantBuilder;
+
+    let cfg = SchemaConfig::default();
+
+    // Regular NaN stays non-stale, STALE_NAN overwrites regular NaN, and vice versa.
+    let b0 = build_batch(
+        &cfg,
+        &[(
+            "up",
+            &[("job", "api")],
+            &[(1_000, f64::NAN), (2_000, f64::NAN), (3_000, STALE_NAN)],
+        )],
+    );
+    let b1 = build_batch(
+        &cfg,
+        &[(
+            "up",
+            &[("job", "api")],
+            &[(2_000, STALE_NAN), (3_000, f64::NAN)],
+        )],
+    );
+    let merged = merge_overlapping_batches(&[b0.batch, b1.batch], None).unwrap();
+    let samples = &decode_rows(&merged.batch)[0].samples;
+    assert_eq!(samples.len(), 3);
+    assert!(f64::from_bits(samples[0].1).is_nan() && !is_stale_nan(f64::from_bits(samples[0].1)));
+    assert_eq!(samples[1].1, STALE_NAN_BITS);
+    assert!(f64::from_bits(samples[2].1).is_nan() && !is_stale_nan(f64::from_bits(samples[2].1)));
+
+    // Forged `series_id` with differing residual labels must fail with `series_id collision`.
+    let a = build_batch(
+        &cfg,
+        &[(
+            "http",
+            &[("job", "api"), ("handler", "/a")],
+            &[(1_000, 1.0)],
+        )],
+    );
+    let b_raw = build_batch(
+        &cfg,
+        &[(
+            "http",
+            &[("job", "api"), ("handler", "/b")],
+            &[(2_000, 2.0)],
+        )],
+    );
+    let sid_a = a
+        .batch
+        .column_by_name(COL_SERIES_ID)
+        .unwrap()
+        .as_primitive::<UInt64Type>()
+        .value(0);
+    let b_forged = replace_column(
+        &b_raw.batch,
+        COL_SERIES_ID,
+        Arc::new(UInt64Array::from(vec![sid_a])),
+    );
+    assert_invalid_merge(
+        merge_overlapping_batches(&[a.batch.clone(), b_forged], None),
+        "series_id collision",
+    );
+
+    // Identical residual labels with different Variant metadata dictionaries are accepted.
+    let mut alt_builder = VariantBuilder::new();
+    let mut obj = alt_builder.new_object();
+    obj.insert("aaa_empty", "");
+    obj.insert("handler", "/a");
+    obj.finish();
+    let (alt_meta, alt_val) = alt_builder.finish();
+    let a_labels = a.batch.column_by_name(COL_LABELS).unwrap().as_struct();
+    let a_schema = a.batch.schema();
+    let DataType::Struct(label_fields) = a_schema.field_with_name(COL_LABELS).unwrap().data_type()
+    else {
+        panic!("labels must be struct");
+    };
+    let mut alt_cols: Vec<ArrayRef> = a_labels.columns().to_vec();
+    alt_cols[label_fields.find("metadata").unwrap().0] =
+        Arc::new(BinaryViewArray::from_iter_values([alt_meta.as_slice()]));
+    alt_cols[label_fields.find("value").unwrap().0] =
+        Arc::new(BinaryViewArray::from_iter([Some(alt_val.as_slice())]));
+    let alt_labels = StructArray::try_new(label_fields.clone(), alt_cols, None).unwrap();
+    let a_alt_dict = replace_column(&a.batch, COL_LABELS, Arc::new(alt_labels));
+    let merged_alt = merge_overlapping_batches(&[a.batch, a_alt_dict], None).unwrap();
+    assert_eq!(merged_alt.meta.row_count, 1);
+
+    // `labels.value = null` and `labels.value = Some(empty Variant object {})` are treated as equal.
+    let hot_only = build_batch(&cfg, &[("up", &[("job", "api")], &[(1_000, 1.0)])]).batch;
+    let mut empty_vb = VariantBuilder::new();
+    empty_vb.new_object().finish();
+    let (em_meta, em_val) = empty_vb.finish();
+    let h_labels = hot_only.column_by_name(COL_LABELS).unwrap().as_struct();
+    let mut h_cols: Vec<ArrayRef> = h_labels.columns().to_vec();
+    h_cols[label_fields.find("metadata").unwrap().0] =
+        Arc::new(BinaryViewArray::from_iter_values([em_meta.as_slice()]));
+    h_cols[label_fields.find("value").unwrap().0] =
+        Arc::new(BinaryViewArray::from_iter([Some(em_val.as_slice())]));
+    let h_empty_obj = StructArray::try_new(label_fields.clone(), h_cols, None).unwrap();
+    let hot_with_empty_obj = replace_column(&hot_only, COL_LABELS, Arc::new(h_empty_obj));
+    let merged_empty_obj =
+        merge_overlapping_batches(&[hot_only, hot_with_empty_obj], None).unwrap();
+    assert_eq!(merged_empty_obj.meta.row_count, 1);
 }
