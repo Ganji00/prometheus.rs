@@ -213,7 +213,8 @@ fn merge_overlapping_batches_coalesces_dedups_and_preserves_stale_nan() {
         ],
     );
 
-    // Part 2 (out-of-order late arrival for t=500 + t=3000 overlap keeping p2).
+    // Part 2 (late arrival with smaller min_ts=500 plus 3-way t=2000 overlap where p2 must win,
+    // exercising `matching_chunks.sort_unstable()` rather than heap-pop order).
     let p2 = build_batch(
         &cfg,
         &[
@@ -224,7 +225,7 @@ fn merge_overlapping_batches_coalesces_dedups_and_preserves_stale_nan() {
                     ("namespace", "prod"),
                     ("handler", "/v1/query"),
                 ],
-                &[(500, 5.0)],
+                &[(500, 5.0), (2_000, 30.0)],
             ),
             (
                 "up",
@@ -247,7 +248,7 @@ fn merge_overlapping_batches_coalesces_dedups_and_preserves_stale_nan() {
                     ("namespace", "prod"),
                     ("handler", "/v1/query"),
                 ],
-                &[(500, 5.0), (1_000, 10.0), (2_000, 25.0), (3_000, STALE_NAN)],
+                &[(500, 5.0), (1_000, 10.0), (2_000, 30.0), (3_000, STALE_NAN)],
             ),
             (
                 "up",
