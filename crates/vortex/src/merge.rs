@@ -257,7 +257,13 @@ impl<'a> BatchView<'a> {
     #[inline]
     fn hot_value(&self, row: usize, hot_idx: usize) -> Option<&'a str> {
         let sv = self.hot_cols[hot_idx];
-        (!sv.is_null(row)).then(|| sv.value(row))
+        if sv.is_null(row) {
+            return None;
+        }
+        // Prometheus treats empty label values as absent, matching `ChunkBatchBuilder` and
+        // `compute_series_id`.
+        let val = sv.value(row);
+        (!val.is_empty()).then_some(val)
     }
 
     #[inline]
@@ -491,9 +497,7 @@ pub fn merge_overlapping_batches(
             metric_names.push(name.to_owned());
         }
         for (i, bounds) in hot_bounds.iter_mut().enumerate() {
-            if let Some(val) = src_view.hot_value(src_row, i)
-                && !val.is_empty()
-            {
+            if let Some(val) = src_view.hot_value(src_row, i) {
                 match bounds {
                     Some(b) => b.observe(val),
                     None => *bounds = Some(ColumnBounds::single(val)),
