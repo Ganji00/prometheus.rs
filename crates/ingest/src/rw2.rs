@@ -86,6 +86,10 @@ impl Rw2ResponseHeaders {
 
 /// Minimum valid Zstandard window size per RFC 8878 §3.1.1.1.2 (1 KiB).
 const MIN_ZSTD_WINDOW_BYTES: u64 = 1024;
+/// Default upper bound on total expanded label bytes across all materialized chunks in a single
+/// Remote Write 2.0 request (128 MiB), preventing quadratic memory amplification via symbol-table
+/// fan-out.
+pub const DEFAULT_MAX_EXPANDED_LABEL_BYTES: usize = 4 * DEFAULT_MAX_BODY_BYTES;
 
 /// Configuration for [`Rw2Decoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +102,8 @@ pub struct Rw2Config {
     max_decoded_bytes: usize,
     /// Maximum allowed zstd decoder window size in bytes.
     max_zstd_window_bytes: u64,
+    /// Maximum total expanded label bytes across all emitted chunks in a single request.
+    max_expanded_label_bytes: usize,
 }
 
 impl Default for Rw2Config {
@@ -107,6 +113,7 @@ impl Default for Rw2Config {
             max_compressed_bytes: DEFAULT_MAX_BODY_BYTES,
             max_decoded_bytes: DEFAULT_MAX_BODY_BYTES,
             max_zstd_window_bytes: DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            max_expanded_label_bytes: DEFAULT_MAX_EXPANDED_LABEL_BYTES,
         }
     }
 }
@@ -138,6 +145,13 @@ impl Rw2Config {
     #[must_use]
     pub const fn max_zstd_window_bytes(&self) -> u64 {
         self.max_zstd_window_bytes
+    }
+
+    /// Returns the maximum allowed total expanded label bytes per request.
+    #[inline]
+    #[must_use]
+    pub const fn max_expanded_label_bytes(&self) -> usize {
+        self.max_expanded_label_bytes
     }
 
     /// Sets the shared [`IngestConfig`].
@@ -191,6 +205,17 @@ impl Rw2Config {
         self.max_zstd_window_bytes = max_bytes;
         Ok(self)
     }
+
+    /// Sets the maximum allowed total expanded label bytes across emitted chunks in one request.
+    pub fn with_max_expanded_label_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
+        if max_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_expanded_label_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        self.max_expanded_label_bytes = max_bytes;
+        Ok(self)
+    }
 }
 
 /// Reusable scratch buffers kept separate from [`Decompressor`] so wire bytes can be scanned
@@ -240,6 +265,7 @@ impl Rw2Scratch {
     fn decode_protobuf_bytes(
         &mut self,
         ingest: &IngestConfig,
+        max_expanded_label_bytes: usize,
         raw: &[u8],
     ) -> Result<IngestBatch, IngestError> {
         self.symbols.prepare();
@@ -261,6 +287,8 @@ impl Rw2Scratch {
             ..IngestStats::default()
         };
         let mut builder = ChunkBatchBuilder::new(ingest.schema().clone());
+        let chunk_cap = ingest.schema().max_samples_per_chunk();
+        let mut expanded_label_bytes = 0usize;
 
         for ts_idx in 0..self.ts_spans.len() {
             let (start, end) = self.ts_spans[ts_idx];
@@ -283,7 +311,7 @@ impl Rw2Scratch {
             stats.skipped_histograms += parsed.histograms;
             stats.skipped_exemplars += parsed.exemplars;
 
-            let name_sym = validate_and_prepare_labels_inner(
+            let (name_sym, series_label_bytes) = validate_and_prepare_labels_inner(
                 ts_idx,
                 ingest,
                 &self.raw_label_refs,
@@ -302,6 +330,17 @@ impl Rw2Scratch {
 
             if self.samples.is_empty() {
                 continue;
+            }
+
+            // Guard against quadratic symbol-table fan-out where one large symbol is referenced by
+            // many series (or split across many chunks).
+            let chunks = chunk_cap.map_or(1, |cap| self.samples.len().div_ceil(cap));
+            expanded_label_bytes =
+                expanded_label_bytes.saturating_add(series_label_bytes.saturating_mul(chunks));
+            if expanded_label_bytes > max_expanded_label_bytes {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: max_expanded_label_bytes,
+                });
             }
 
             let name = self.symbols.get(name_sym as usize);
@@ -330,8 +369,9 @@ impl Rw2Scratch {
 }
 
 /// Validates `labels_refs`, checks for duplicate label names and missing `__name__`,
-/// strips configured HA replica labels and empty values, and writes canonical
-/// `(key_sym, val_sym)` pairs (excluding `__name__`) into `label_pairs`.
+/// strips configured HA replica labels and empty values, writes canonical
+/// `(key_sym, val_sym)` pairs (excluding `__name__`) into `label_pairs`, and returns
+/// `(name_sym, expanded_label_bytes)`.
 fn validate_and_prepare_labels_inner(
     ts_idx: usize,
     ingest: &IngestConfig,
@@ -340,7 +380,7 @@ fn validate_and_prepare_labels_inner(
     sym_class: &mut [u8],
     label_pairs: &mut Vec<(u32, u32)>,
     unsorted_keys: &mut Vec<u32>,
-) -> Result<u32, IngestError> {
+) -> Result<(u32, usize), IngestError> {
     let (pairs, rem) = labels_refs.as_chunks::<2>();
     if !rem.is_empty() {
         return Err(IngestError::InvalidRequest(format!(
@@ -354,6 +394,7 @@ fn validate_and_prepare_labels_inner(
     label_pairs.clear();
     let mut prev_raw_key: Option<(u32, &str)> = None;
     let mut name_sym: Option<u32> = None;
+    let mut expanded_bytes = 0usize;
 
     // Validate all symbol indices, empty label names, and detect duplicates even on stripped
     // replica/empty labels.
@@ -406,17 +447,25 @@ fn validate_and_prepare_labels_inner(
         prev_raw_key = Some((k_sym, key));
 
         if cls == SYM_NAME {
-            if v_sym == 0 || symbols.get(v_idx).is_empty() {
+            let val = symbols.get(v_idx);
+            if v_sym == 0 || val.is_empty() {
                 return Err(IngestError::InvalidRequest(format!(
                     "timeseries[{ts_idx}] has empty {COL_NAME} value"
                 )));
             }
+            expanded_bytes = expanded_bytes.saturating_add(val.len());
             name_sym = Some(v_sym);
             continue;
         }
 
-        if cls == SYM_NORMAL && v_sym != 0 && !symbols.get(v_idx).is_empty() {
-            label_pairs.push((k_sym, v_sym));
+        if cls == SYM_NORMAL && v_sym != 0 {
+            let val = symbols.get(v_idx);
+            if !val.is_empty() {
+                expanded_bytes = expanded_bytes
+                    .saturating_add(key.len())
+                    .saturating_add(val.len());
+                label_pairs.push((k_sym, v_sym));
+            }
         }
     }
 
@@ -437,11 +486,12 @@ fn validate_and_prepare_labels_inner(
         }
     }
 
-    name_sym.ok_or_else(|| {
+    let name_sym = name_sym.ok_or_else(|| {
         IngestError::InvalidRequest(format!(
             "timeseries[{ts_idx}] is missing required {COL_NAME} label"
         ))
-    })
+    })?;
+    Ok((name_sym, expanded_bytes))
 }
 
 /// Reusable Remote Write 2.0 decoder converting HTTP/protobuf payloads directly
@@ -506,7 +556,11 @@ impl Rw2Decoder {
             self.config.max_decoded_bytes,
             self.config.max_zstd_window_bytes,
         )?;
-        let result = self.scratch.decode_protobuf_bytes(&self.config.ingest, raw);
+        let result = self.scratch.decode_protobuf_bytes(
+            &self.config.ingest,
+            self.config.max_expanded_label_bytes,
+            raw,
+        );
         // Release raw wire bytes immediately and trim oversized scratch buffers after spikes.
         self.decompressor.trim_buffers();
         self.scratch.reset();
@@ -520,9 +574,11 @@ impl Rw2Decoder {
                 limit: self.config.max_decoded_bytes,
             });
         }
-        let result = self
-            .scratch
-            .decode_protobuf_bytes(&self.config.ingest, protobuf);
+        let result = self.scratch.decode_protobuf_bytes(
+            &self.config.ingest,
+            self.config.max_expanded_label_bytes,
+            protobuf,
+        );
         self.scratch.reset();
         result
     }
@@ -1599,5 +1655,43 @@ mod tests {
         let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
         assert!(!decode_row_labels(&out.batch, &hot, 0).contains_key("empty_lbl"));
         assert!(!decode_row_labels(&out.batch, &hot, 1).contains_key("empty_lbl"));
+    }
+
+    #[test]
+    fn rejects_quadratic_symbol_table_label_fanout_with_413() {
+        let big_name = "m".repeat(2048);
+        let series: Vec<TestTimeSeries> = (0..16)
+            .map(|i| TestTimeSeries {
+                labels_refs: vec![1, 2],
+                samples: vec![TestSample {
+                    value: i as f64,
+                    timestamp: 1_000 + i,
+                    start_timestamp: 0,
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let wire = make_req(&["", "__name__", &big_name], series).encode_to_vec();
+        // Wire payload is ~2.4 KiB while expanded metric names are 32 KiB.
+        assert!(wire.len() < 4096);
+
+        let cfg = Rw2Config::default()
+            .with_max_expanded_label_bytes(16 * 1024)
+            .unwrap();
+        let mut decoder = Rw2Decoder::new(cfg);
+        let err = decoder.decode_protobuf(&wire).unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit: 16384 }),
+            "got: {err}"
+        );
+        assert_eq!(err.http_status_code(), 413);
+
+        // Raising the expanded cap to exact 32 KiB allows the same request through.
+        let ok_cfg = Rw2Config::default()
+            .with_max_expanded_label_bytes(32 * 1024)
+            .unwrap();
+        let mut ok_decoder = Rw2Decoder::new(ok_cfg);
+        let out = ok_decoder.decode_protobuf(&wire).unwrap();
+        assert_eq!(out.batch.num_rows(), 16);
     }
 }

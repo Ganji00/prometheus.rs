@@ -29,7 +29,7 @@ pub use decompress::{
 pub use error::IngestError;
 pub use prometheus_schema::{FileMeta, SchemaConfig};
 pub use rw2::{
-    HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS, HEADER_WRITTEN_SAMPLES, Rw2Config,
-    Rw2Decoder, Rw2ResponseHeaders,
+    DEFAULT_MAX_EXPANDED_LABEL_BYTES, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS,
+    HEADER_WRITTEN_SAMPLES, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
 };
 pub use schema::{IngestBatch, IngestConfig, IngestStats};
