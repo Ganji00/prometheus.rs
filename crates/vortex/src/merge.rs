@@ -633,13 +633,14 @@ fn merge_batches_with_groups(
     let names_col = arrow_select::interleave::interleave(&name_arrays, &row_sources)?;
     let labels_col = arrow_select::interleave::interleave(&label_arrays, &row_sources)?;
 
+    let sample_fields = sample_struct_fields();
     let sample_item_field = Arc::new(Field::new(
         "item",
-        DataType::Struct(sample_struct_fields()),
+        DataType::Struct(sample_fields.clone()),
         false,
     ));
     let sample_struct = StructArray::try_new(
-        sample_struct_fields(),
+        sample_fields,
         vec![
             Arc::new(TimestampMillisecondArray::from(out_sample_ts)) as ArrayRef,
             Arc::new(Float64Array::from(out_sample_vals)) as ArrayRef,
