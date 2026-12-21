@@ -37,7 +37,7 @@ use vortex::session::VortexSession;
 
 use crate::{
     CompressionPreset, Error, Result, open_vortex_buffer, open_vortex_file, read_all_batches,
-    write_vortex_bytes, write_vortex_file,
+    validate_matching_schema, write_vortex_bytes, write_vortex_file,
 };
 
 /// Typed column views into one validated, non-empty `chunk_hot_variant_v1` [`RecordBatch`].
@@ -319,25 +319,13 @@ pub fn merge_overlapping_batches(
     let target_schema = batches[0].schema();
     let hot_labels = validate_schema(target_schema.as_ref())?;
     for (idx, batch) in batches.iter().enumerate().skip(1) {
-        let schema = batch.schema();
-        let hot = validate_schema(schema.as_ref())?;
-        if hot != hot_labels {
-            return Err(Error::InvalidMerge(format!(
-                "batch {idx} hot labels {hot:?} do not match target {hot_labels:?}"
-            )));
-        }
-        if schema.fields() != target_schema.fields() {
-            return Err(Error::InvalidMerge(format!(
-                "batch {idx} Arrow schema fields do not match target schema"
-            )));
-        }
-        if schema.metadata() != target_schema.metadata() {
-            return Err(Error::InvalidMerge(format!(
-                "batch {idx} Arrow schema metadata {:?} do not match target {:?}",
-                schema.metadata(),
-                target_schema.metadata()
-            )));
-        }
+        validate_matching_schema(
+            target_schema.as_ref(),
+            &hot_labels,
+            batch.schema().as_ref(),
+            "batch",
+            idx,
+        )?;
     }
 
     let mut views = Vec::with_capacity(batches.len());

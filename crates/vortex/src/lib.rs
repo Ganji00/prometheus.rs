@@ -87,3 +87,36 @@ pub enum Error {
 
 /// Convenience result alias for [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Validates that `candidate` conforms to `chunk_hot_variant_v1` and matches `target` on hot
+/// labels, Arrow fields, and schema metadata.
+pub(crate) fn validate_matching_schema(
+    target: &arrow_schema::Schema,
+    target_hot: &[String],
+    candidate: &arrow_schema::Schema,
+    kind: &str,
+    idx: usize,
+) -> Result<()> {
+    if std::ptr::eq(target, candidate) {
+        return Ok(());
+    }
+    let hot = prometheus_schema::validate_schema(candidate)?;
+    if hot != target_hot {
+        return Err(Error::InvalidMerge(format!(
+            "{kind} {idx} hot labels {hot:?} do not match target {target_hot:?}"
+        )));
+    }
+    if candidate.fields() != target.fields() {
+        return Err(Error::InvalidMerge(format!(
+            "{kind} {idx} Arrow schema fields do not match target schema"
+        )));
+    }
+    if candidate.metadata() != target.metadata() {
+        return Err(Error::InvalidMerge(format!(
+            "{kind} {idx} Arrow schema metadata {:?} does not match target {:?}",
+            candidate.metadata(),
+            target.metadata()
+        )));
+    }
+    Ok(())
+}
