@@ -1,0 +1,26 @@
+[package]
+name = "prometheus-monolith"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Experimental single-node Prometheus: PromQL instant queries over a fake in-memory store"
+readme = "README.md"
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+datafusion.workspace = true
+form_urlencoded.workspace = true
+promql-engine.workspace = true
+promql-parser.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+
+[lints]
+workspace = true
