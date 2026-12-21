@@ -41,7 +41,9 @@ benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", tag = "v0.1.0" }
 parquet-variant = "60.2.0"
 parquet-variant-compute = "60.2.0"
 thiserror = "2.0"
-vortex = { version = "0.97.0", default-features = false, features = ["files", "parquet-variant", "tokio", "zstd"] }
+# Temporary pin to merged https://github.com/vortex-data/vortex/pull/13606 until released on crates.io,
+# which gates `custom-labels` (libclang/bindgen), `smol`, `url`, and `moka` behind features.
+vortex = { git = "https://github.com/vortex-data/vortex", rev = "5d3c4e61deb4b7beac885ddeea8f9edbc9cb6cd9", default-features = false, features = ["files", "parquet-variant", "tokio", "zstd"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [workspace.lints.rust]

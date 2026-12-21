@@ -17,8 +17,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, RecordBatch};
-use arrow_schema::{Field, Schema};
+use arrow_array::{Array, ArrayRef as ArrowArrayRef, RecordBatch, StructArray as ArrowStructArray};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use prometheus_schema::{
     COL_LABELS, Error as SchemaError, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS, META_LAYOUT,
     META_SCHEMA_VERSION, SCHEMA_VERSION, validate_schema,
@@ -81,14 +81,24 @@ pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<
     };
     let schema_ref = Arc::new(schema.clone());
     let target_field = Field::new_struct("", schema.fields().clone(), false);
+    let labels_idx = schema.index_of(COL_LABELS)?;
+    let sorted_target_field = if !is_strictly_sorted(&expected_hot) {
+        Some(target_field_with_sorted_typed_value(schema, labels_idx)?)
+    } else {
+        None
+    };
     let mut ctx = file.session().create_execution_ctx();
     let mut out = Vec::with_capacity(chunks.len());
     for arr in chunks {
         if arr.is_empty() {
             continue;
         }
-        let arr = validate_chunk_hot_labels(arr, &expected_hot, &mut ctx)?;
-        let arrow = arr.execute_arrow(Some(&target_field), &mut ctx)?;
+        let (arr, export_order) = validate_chunk_hot_labels(arr, &expected_hot, &mut ctx)?;
+        let export_target = match export_order {
+            TypedValueExportOrder::Schema => &target_field,
+            TypedValueExportOrder::Sorted => sorted_target_field.as_ref().unwrap_or(&target_field),
+        };
+        let arrow = arr.execute_arrow(Some(export_target), &mut ctx)?;
         let Some(struct_arr) = arrow.as_struct_opt() else {
             return Err(SchemaError::InvalidSchema(format!(
                 "vortex chunk must export to an Arrow StructArray, got {}",
@@ -103,10 +113,12 @@ pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<
             ))
             .into());
         }
-        out.push(RecordBatch::try_new(
-            Arc::clone(&schema_ref),
-            struct_arr.columns().to_vec(),
-        )?);
+        let mut columns = struct_arr.columns().to_vec();
+        if export_order == TypedValueExportOrder::Sorted {
+            columns[labels_idx] =
+                reorder_labels_typed_value(&columns[labels_idx], schema.field(labels_idx))?;
+        }
+        out.push(RecordBatch::try_new(Arc::clone(&schema_ref), columns)?);
     }
     Ok(out)
 }
@@ -164,6 +176,19 @@ fn check_metadata_segment(file: &VortexFile, key: &str, expected: &str) -> Resul
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypedValueExportOrder {
+    /// Export keeps `typed_value` in `schema`'s validated hot-label order.
+    Schema,
+    /// Vortex sorts `Variant::shredded()` fields lexicographically when reconstructing Parquet
+    /// Variant `typed_value`, and `export_storage_to_target` matches struct fields positionally.
+    Sorted,
+}
+
+fn is_strictly_sorted(names: &[String]) -> bool {
+    names.windows(2).all(|w| w[0] < w[1])
+}
+
 /// Validates shredded hot-label field names/order on a Vortex chunk even for files written without
 /// Prometheus metadata segments, preventing silent positional swaps during Arrow struct export.
 ///
@@ -173,7 +198,7 @@ fn validate_chunk_hot_labels(
     arr: VxArrayRef,
     expected_hot: &[String],
     ctx: &mut ExecutionCtx,
-) -> Result<VxArrayRef> {
+) -> Result<(VxArrayRef, TypedValueExportOrder)> {
     if !arr.dtype().is_struct() {
         return Err(SchemaError::InvalidSchema(format!(
             "vortex chunk root dtype must be a struct, got {}",
@@ -187,35 +212,56 @@ fn validate_chunk_hot_labels(
             "vortex chunk struct missing required column `{COL_LABELS}`"
         ))
     })?;
-    validate_labels_shredded(labels, expected_hot)?;
-    Ok(struct_arr.into_array())
+    let order = validate_labels_shredded(labels, expected_hot)?;
+    Ok((struct_arr.into_array(), order))
 }
 
-fn validate_labels_shredded(labels: &VxArrayRef, expected_hot: &[String]) -> Result<()> {
+fn validate_labels_shredded(
+    labels: &VxArrayRef,
+    expected_hot: &[String],
+) -> Result<TypedValueExportOrder> {
     if let Some(pv) = labels.as_opt::<ParquetVariant>() {
-        return check_shredded_dtype(pv.typed_value().map(|tv| tv.dtype()), expected_hot);
+        check_shredded_dtype(pv.typed_value().map(|tv| tv.dtype()), expected_hot)?;
+        return Ok(TypedValueExportOrder::Schema);
     }
     if let Some(va) = labels.as_opt::<Variant>() {
         return match va.shredded() {
-            Some(sh) => check_shredded_dtype(Some(sh.dtype()), expected_hot),
+            Some(sh) => {
+                check_shredded_dtype(Some(sh.dtype()), expected_hot)?;
+                // NOTE: Vortex sorts `Variant::shredded()` object fields lexicographically when
+                // converting to Parquet Variant `typed_value`, then exports struct targets
+                // positionally. Export into a sorted target and remap columns by name afterward.
+                if is_strictly_sorted(expected_hot) {
+                    Ok(TypedValueExportOrder::Schema)
+                } else {
+                    Ok(TypedValueExportOrder::Sorted)
+                }
+            }
             None => validate_labels_shredded(va.core_storage(), expected_hot),
         };
     }
     if let Some(chunked) = labels.as_opt::<Chunked>() {
-        let mut saw_non_empty = false;
+        let mut order: Option<TypedValueExportOrder> = None;
         for chunk in chunked.iter_chunks() {
             if !chunk.is_empty() {
-                saw_non_empty = true;
-                validate_labels_shredded(chunk, expected_hot)?;
+                let chunk_order = validate_labels_shredded(chunk, expected_hot)?;
+                if let Some(prev) = order
+                    && prev != chunk_order
+                {
+                    return Err(SchemaError::InvalidSchema(format!(
+                        "vortex `{COL_LABELS}` chunked array mixes shredded export orders"
+                    ))
+                    .into());
+                }
+                order = Some(chunk_order);
             }
         }
-        if !saw_non_empty {
-            return Err(SchemaError::InvalidSchema(format!(
+        return order.ok_or_else(|| {
+            SchemaError::InvalidSchema(format!(
                 "vortex `{COL_LABELS}` chunked array has no non-empty chunks"
             ))
-            .into());
-        }
-        return Ok(());
+            .into()
+        });
     }
     if let Some(masked) = labels.as_opt::<Masked>() {
         return validate_labels_shredded(masked.child(), expected_hot);
@@ -226,6 +272,110 @@ fn validate_labels_shredded(labels: &VxArrayRef, expected_hot: &[String]) -> Res
         labels.encoding_id()
     ))
     .into())
+}
+
+fn struct_fields<'a>(dt: &'a DataType, name: &str) -> Result<&'a Fields> {
+    match dt {
+        DataType::Struct(fields) => Ok(fields),
+        _ => Err(SchemaError::InvalidSchema(format!("`{name}` must be a Struct")).into()),
+    }
+}
+
+fn target_field_with_sorted_typed_value(schema: &Schema, labels_idx: usize) -> Result<Field> {
+    let mut top_fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    let labels_field = &top_fields[labels_idx];
+    let mut new_label_children: Vec<Arc<Field>> =
+        struct_fields(labels_field.data_type(), COL_LABELS)?
+            .iter()
+            .cloned()
+            .collect();
+    if let Some(typed_field) = new_label_children
+        .iter_mut()
+        .find(|f| f.name() == "typed_value")
+    {
+        let mut sorted_children: Vec<Arc<Field>> =
+            struct_fields(typed_field.data_type(), "labels.typed_value")?
+                .iter()
+                .cloned()
+                .collect();
+        sorted_children.sort_by(|a, b| a.name().cmp(b.name()));
+        *typed_field = Arc::new(
+            typed_field
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(Fields::from(sorted_children))),
+        );
+    }
+    top_fields[labels_idx] = Arc::new(
+        labels_field
+            .as_ref()
+            .clone()
+            .with_data_type(DataType::Struct(Fields::from(new_label_children))),
+    );
+    Ok(Field::new_struct("", Fields::from(top_fields), false))
+}
+
+/// Reorders exported `labels.typed_value` columns by field name back into `schema`'s hot-label
+/// priority order (zero-copy `Arc::clone` of column handles).
+fn reorder_labels_typed_value(
+    labels_col: &ArrowArrayRef,
+    schema_labels_field: &Field,
+) -> Result<ArrowArrayRef> {
+    let target_label_fields = struct_fields(schema_labels_field.data_type(), COL_LABELS)?;
+    let Some(exported_labels) = labels_col.as_struct_opt() else {
+        return Err(SchemaError::InvalidSchema(format!(
+            "vortex `{COL_LABELS}` column must export to an Arrow StructArray"
+        ))
+        .into());
+    };
+
+    let mut label_cols = Vec::with_capacity(target_label_fields.len());
+    for field in target_label_fields {
+        let col = exported_labels
+            .column_by_name(field.name())
+            .ok_or_else(|| {
+                SchemaError::InvalidSchema(format!(
+                    "exported `{COL_LABELS}` struct missing field `{}`",
+                    field.name()
+                ))
+            })?;
+        if field.name() == "typed_value" {
+            let target_typed_fields = struct_fields(field.data_type(), "labels.typed_value")?;
+            let Some(exported_typed) = col.as_struct_opt() else {
+                return Err(SchemaError::InvalidSchema(
+                    "exported `labels.typed_value` must be an Arrow StructArray".to_owned(),
+                )
+                .into());
+            };
+            let mut typed_cols = Vec::with_capacity(target_typed_fields.len());
+            for hot_field in target_typed_fields {
+                let hot_col = exported_typed
+                    .column_by_name(hot_field.name())
+                    .ok_or_else(|| {
+                        SchemaError::InvalidSchema(format!(
+                            "exported `labels.typed_value` missing hot label `{}`",
+                            hot_field.name()
+                        ))
+                    })?;
+                typed_cols.push(Arc::clone(hot_col));
+            }
+            let reordered_typed = ArrowStructArray::try_new(
+                target_typed_fields.clone(),
+                typed_cols,
+                exported_typed.nulls().cloned(),
+            )?;
+            label_cols.push(Arc::new(reordered_typed) as ArrowArrayRef);
+        } else {
+            label_cols.push(Arc::clone(col));
+        }
+    }
+
+    let rebuilt = ArrowStructArray::try_new(
+        target_label_fields.clone(),
+        label_cols,
+        exported_labels.nulls().cloned(),
+    )?;
+    Ok(Arc::new(rebuilt))
 }
 
 fn check_shredded_dtype(shredded_dtype: Option<&DType>, expected_hot: &[String]) -> Result<()> {
@@ -462,6 +612,54 @@ mod tests {
         .into_array();
         assert!(matches!(
             validate_chunk_hot_labels(bad_labels_struct, &expected, &mut ctx),
+            Err(crate::Error::Schema(_))
+        ));
+
+        // Unsorted hot labels: raw `ParquetVariant` preserves schema order while canonicalized
+        // `Variant` sorts `typed_value` lexicographically on export, and mixing them fails closed.
+        let unsorted_cfg = SchemaConfig::new(["job", "cluster"]).unwrap();
+        let mut unsorted_builder = ChunkBatchBuilder::new(unsorted_cfg);
+        unsorted_builder
+            .push_series(
+                "up",
+                [("cluster", "prod-eu"), ("job", "api")],
+                [Sample::new(1_000, 1.0)],
+            )
+            .unwrap();
+        let unsorted_built = unsorted_builder.finish().unwrap();
+        let unsorted_vx = session
+            .arrow()
+            .from_arrow_record_batch(
+                unsorted_built.batch.clone(),
+                unsorted_built.batch.schema().as_ref(),
+            )
+            .unwrap();
+        let unsorted_struct = unsorted_vx.execute::<StructArray>(&mut ctx).unwrap();
+        let pv_labels = unsorted_struct
+            .unmasked_field_by_name(COL_LABELS)
+            .unwrap()
+            .clone();
+        let canonical_variant = pv_labels
+            .clone()
+            .execute::<vortex::array::arrays::VariantArray>(&mut ctx)
+            .unwrap()
+            .into_array();
+        assert_eq!(
+            validate_labels_shredded(&pv_labels, &swapped).unwrap(),
+            TypedValueExportOrder::Schema
+        );
+        assert_eq!(
+            validate_labels_shredded(&canonical_variant, &swapped).unwrap(),
+            TypedValueExportOrder::Sorted
+        );
+        let mixed = ChunkedArray::try_new(
+            vec![pv_labels, canonical_variant],
+            DType::Variant(Nullability::NonNullable),
+        )
+        .unwrap()
+        .into_array();
+        assert!(matches!(
+            validate_labels_shredded(&mixed, &swapped),
             Err(crate::Error::Schema(_))
         ));
     }
