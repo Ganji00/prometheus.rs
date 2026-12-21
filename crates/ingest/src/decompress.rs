@@ -47,28 +47,38 @@ pub enum Compression {
     Zstd,
 }
 
+fn trim_ows(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
 /// Validates a Remote Write 2.0 `Content-Type` header.
 ///
 /// Mirrors Go `client_golang/exp/api/remote.ParseContentType`: accepts `application/x-protobuf`
 /// (ASCII case-insensitive) with a single `proto=io.prometheus.write.v2.Request` parameter and an
-/// optional `mode` parameter (`none`, `stateless`, or `stateless-st`), rejecting unknown, empty,
-/// malformed, or duplicate parameters with 415.
+/// optional `mode` parameter (`none`, `stateless`, or `stateless-st`), trimming HTTP OWS
+/// (`' '` / `'\t'`) and allowing a trailing semicolon while rejecting unknown, duplicate, or
+/// malformed parameters with 415.
 pub fn parse_rw2_content_type(header: &str) -> Result<(), IngestError> {
-    let mut parts = header.split(';');
-    let media_type = parts.next().unwrap_or("").trim();
+    let mut parts = header.split(';').peekable();
+    let media_type = trim_ows(parts.next().unwrap_or(""));
     if !media_type.eq_ignore_ascii_case("application/x-protobuf") {
         return Err(IngestError::UnsupportedContentType(header.to_owned()));
     }
 
     let mut proto_param: Option<&str> = None;
     let mut mode_param: Option<&str> = None;
-    for param in parts {
-        let param = param.trim();
+    while let Some(raw_param) = parts.next() {
+        let param = trim_ows(raw_param);
+        // Match Go `mime.ParseMediaType` / RFC 9110 §5.6.6: accept a single trailing `;` with OWS,
+        // but reject empty parameters before another segment (such as `;;`).
+        if param.is_empty() && parts.peek().is_none() {
+            break;
+        }
         let Some((raw_key, raw_val)) = param.split_once('=') else {
             return Err(IngestError::UnsupportedContentType(header.to_owned()));
         };
-        let key = raw_key.trim();
-        let val = unquote_media_param(raw_val.trim())
+        let key = trim_ows(raw_key);
+        let val = unquote_media_param(trim_ows(raw_val))
             .ok_or_else(|| IngestError::UnsupportedContentType(header.to_owned()))?;
         if key.eq_ignore_ascii_case("proto") {
             if proto_param.is_some() {
@@ -129,7 +139,7 @@ where
         .chain(iter)
     {
         for part in header.split(',') {
-            let enc = part.trim_matches(|c| c == ' ' || c == '\t');
+            let enc = trim_ows(part);
             if enc.is_empty() {
                 continue;
             }
@@ -591,6 +601,8 @@ mod tests {
             "application/x-protobuf; PROTO = io.prometheus.write.v2.Request; mode=none",
             "application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=stateless",
             "application/x-protobuf;mode=\"stateless-st\";proto=io.prometheus.write.v2.Request",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request;",
+            "application/x-protobuf;\tproto=io.prometheus.write.v2.Request; \t",
         ] {
             assert!(
                 parse_rw2_content_type(valid).is_ok(),
@@ -617,7 +629,9 @@ mod tests {
             "application/x-protobuf;proto=prometheus.WriteRequest;proto=io.prometheus.write.v2.Request",
             "application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=none;mode=stateless",
             "application/x-protobuf;;proto=io.prometheus.write.v2.Request",
-            "application/x-protobuf;proto=io.prometheus.write.v2.Request;",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request;;",
+            "application/x-protobuf\u{00a0};proto=io.prometheus.write.v2.Request",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request\r\n",
             "application/x-protobuf;proto=\"io.prometheus.write.v2.Request",
             "application/x-protobuf;proto",
         ] {
