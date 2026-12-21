@@ -20,6 +20,7 @@
 
 mod builder;
 mod config;
+mod labels;
 mod meta;
 mod schema;
 mod series_id;
