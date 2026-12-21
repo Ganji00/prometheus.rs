@@ -644,4 +644,117 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn covers_varint_key_skip_field_group_depth_and_metadata_wire_guardrails() {
+        // Varint boundaries: EOF, 1-byte, 2-byte, 3-byte truncation, 10-byte u64::MAX / i64::MIN,
+        // and 10th-byte overflow (0x02).
+        let mut empty: &[u8] = &[];
+        assert!(matches!(
+            decode_varint(&mut empty),
+            Err(IngestError::ProtoDecode(_))
+        ));
+
+        let mut trunc3: &[u8] = &[0x80, 0x80, 0x80];
+        assert!(matches!(
+            decode_varint(&mut trunc3),
+            Err(IngestError::ProtoDecode(_))
+        ));
+
+        let mut overflow10: &[u8] = &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        assert!(matches!(
+            decode_varint(&mut overflow10),
+            Err(IngestError::ProtoDecode(_))
+        ));
+
+        // 10-byte negative int64 timestamps (-1 and i64::MIN) decode cleanly through parse_sample.
+        for neg_ts in [-1i64, i64::MIN] {
+            let mut sb = Vec::new();
+            push_key(&mut sb, 2, WIRE_VARINT);
+            push_varint(&mut sb, neg_ts as u64);
+            let s = parse_sample(&sb).unwrap();
+            assert_eq!(s.timestamp_ms, neg_ts);
+        }
+
+        // Key > u32::MAX must fail with ProtoDecode.
+        let mut big_key = Vec::new();
+        push_varint(
+            &mut big_key,
+            (u64::from(u32::MAX) + 1) | u64::from(WIRE_VARINT),
+        );
+        let mut big_key_slice = big_key.as_slice();
+        assert!(matches!(
+            decode_key(&mut big_key_slice),
+            Err(IngestError::ProtoDecode(_))
+        ));
+
+        // Unknown fields on Request, TimeSeries, and Metadata across all wire types (varint,
+        // fixed64, len-delimited, fixed32, and 2-level nested groups).
+        let mut unknown_all = Vec::new();
+        push_key(&mut unknown_all, 10, WIRE_VARINT);
+        push_varint(&mut unknown_all, 12345);
+        push_f64(&mut unknown_all, 11, 9.5);
+        push_len(&mut unknown_all, 12, b"opaque");
+        push_key(&mut unknown_all, 13, WIRE_I32);
+        unknown_all.extend_from_slice(&[1, 2, 3, 4]);
+        // Outer group tag 14 containing inner group tag 15 containing a varint.
+        push_key(&mut unknown_all, 14, WIRE_SGROUP);
+        push_key(&mut unknown_all, 15, WIRE_SGROUP);
+        push_key(&mut unknown_all, 1, WIRE_VARINT);
+        push_varint(&mut unknown_all, 7);
+        push_key(&mut unknown_all, 15, WIRE_EGROUP);
+        push_key(&mut unknown_all, 14, WIRE_EGROUP);
+
+        let mut arena = SymbolArena::default();
+        arena.prepare();
+        let mut spans = Vec::new();
+        scan_request(&unknown_all, &mut arena, &mut spans).unwrap();
+        assert!(arena.is_empty());
+        assert!(spans.is_empty());
+
+        let (mut help_ref, mut unit_ref) = (0u32, 0u32);
+        parse_metadata_into(&unknown_all, &mut help_ref, &mut unit_ref).unwrap();
+        assert_eq!((help_ref, unit_ref), (0, 0));
+
+        // Truncated 32-bit unknown field -> ProtoDecode.
+        let mut trunc_i32 = Vec::new();
+        push_key(&mut trunc_i32, 13, WIRE_I32);
+        trunc_i32.extend_from_slice(&[1, 2, 3]);
+        assert!(matches!(
+            scan_request(&trunc_i32, &mut arena, &mut spans),
+            Err(IngestError::ProtoDecode(_))
+        ));
+
+        // Mismatched EndGroup tag -> ProtoDecode.
+        let mut mismatch_group = Vec::new();
+        push_key(&mut mismatch_group, 14, WIRE_SGROUP);
+        push_key(&mut mismatch_group, 15, WIRE_EGROUP);
+        assert!(matches!(
+            scan_request(&mismatch_group, &mut arena, &mut spans),
+            Err(IngestError::ProtoDecode(_))
+        ));
+
+        // Exceeding MAX_GROUP_DEPTH nested groups -> ProtoDecode.
+        let mut deep_groups = Vec::new();
+        for _ in 0..=MAX_GROUP_DEPTH {
+            push_key(&mut deep_groups, 14, WIRE_SGROUP);
+        }
+        for _ in 0..=MAX_GROUP_DEPTH {
+            push_key(&mut deep_groups, 14, WIRE_EGROUP);
+        }
+        assert!(matches!(
+            scan_request(&deep_groups, &mut arena, &mut spans),
+            Err(IngestError::ProtoDecode(_))
+        ));
+
+        // Invalid wire type (fixed64) on TimeSeries.labels_refs -> ProtoDecode.
+        let mut bad_labels_wt = Vec::new();
+        push_f64(&mut bad_labels_wt, 1, 1.0);
+        let mut label_refs = Vec::new();
+        let mut samples = Vec::new();
+        assert!(matches!(
+            parse_timeseries(0, &bad_labels_wt, 4, &mut label_refs, &mut samples),
+            Err(IngestError::ProtoDecode(_))
+        ));
+    }
 }

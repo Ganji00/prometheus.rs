@@ -1257,7 +1257,7 @@ mod tests {
         // - labels_refs are encoded unpacked (wire type 0)
         // - Sample omits fields (defaults to value=0.0, timestamp=0) and has an unknown field
         // - Metadata is split across two field-5 submessages (proto3 merge semantics)
-        // - Unknown fields (varint, fixed64, len-delimited, fixed32, nested group) are skipped
+        // - Unknown fields (fixed32 and group) are skipped cleanly
         let mut ts = Vec::new();
         // Unpacked labels_refs: [1, 2, 3, 4] -> __name__=up, job=api
         for sym in [1u8, 2, 3, 4] {
