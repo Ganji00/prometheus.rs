@@ -63,6 +63,10 @@ pub async fn open_vortex_file(
 /// Validates that `schema` conforms to `chunk_hot_variant_v1` and matches the file's top-level
 /// column order and shredded `hot_labels` layout before converting to Arrow, because Vortex exports
 /// struct targets positionally.
+///
+/// Decoding each Vortex chunk into Arrow (`execute_arrow`) runs synchronously on the calling async
+/// task. Callers on a latency-sensitive Tokio runtime should offload large scans to a blocking or
+/// dedicated CPU pool.
 pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<RecordBatch>> {
     let expected_hot = validate_schema(schema)?;
     validate_file_layout(file, schema, &expected_hot)?;
