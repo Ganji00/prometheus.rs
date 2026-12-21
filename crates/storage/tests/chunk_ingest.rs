@@ -19,9 +19,10 @@ use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, TimestampMillisecondType};
-use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray, StructArray};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use prometheus_schema::{
-    COL_SAMPLES, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample, SchemaConfig,
+    COL_LABELS, COL_SAMPLES, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample, SchemaConfig,
     hot_variant_schema,
 };
 use prometheus_storage::{Error, Limits, MemTable};
@@ -155,6 +156,73 @@ fn append_chunk_batch_handles_unshredded_empty_and_rejects_invalid_schema() {
     let mut app = table.appender();
     assert!(matches!(
         app.append_chunk_batch(&wrong),
+        Err(Error::Schema(_))
+    ));
+
+    // Malformed shredded hot-label fallback (`Binary` instead of `BinaryView`) must return an error
+    // rather than panicking when casting.
+    let hot_cfg = SchemaConfig::new(["job"]).unwrap();
+    let mut hb = ChunkBatchBuilder::new(hot_cfg.clone());
+    hb.push_series("up", [("job", "api")], [Sample::new(100, 1.0)])
+        .unwrap();
+    let good = hb.finish().unwrap().batch;
+    let labels_idx = good.schema().index_of(COL_LABELS).unwrap();
+    let labels_arr = good.column(labels_idx).as_struct();
+    let typed_arr = labels_arr
+        .column_by_name("typed_value")
+        .unwrap()
+        .as_struct();
+    let job_arr = typed_arr.column_by_name("job").unwrap().as_struct();
+    let bad_job_fields = Fields::from(vec![
+        Field::new("value", DataType::Binary, true),
+        Field::new("typed_value", DataType::Utf8View, true),
+    ]);
+    let bad_job = StructArray::try_new(
+        bad_job_fields.clone(),
+        vec![
+            Arc::new(BinaryArray::from(vec![None::<&[u8]>])) as ArrayRef,
+            Arc::clone(job_arr.column_by_name("typed_value").unwrap()),
+        ],
+        None,
+    )
+    .unwrap();
+    let bad_typed_fields = Fields::from(vec![Field::new(
+        "job",
+        DataType::Struct(bad_job_fields),
+        false,
+    )]);
+    let bad_typed =
+        StructArray::try_new(bad_typed_fields.clone(), vec![Arc::new(bad_job)], None).unwrap();
+    let bad_labels_fields = Fields::from(vec![
+        Field::new("metadata", DataType::BinaryView, false),
+        Field::new("value", DataType::BinaryView, true),
+        Field::new("typed_value", DataType::Struct(bad_typed_fields), true),
+    ]);
+    let bad_labels = StructArray::try_new(
+        bad_labels_fields.clone(),
+        vec![
+            Arc::clone(labels_arr.column_by_name("metadata").unwrap()),
+            Arc::clone(labels_arr.column_by_name("value").unwrap()),
+            Arc::new(bad_typed),
+        ],
+        None,
+    )
+    .unwrap();
+    let mut fields: Vec<Field> = good
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields[labels_idx] = Field::new(COL_LABELS, DataType::Struct(bad_labels_fields), false)
+        .with_metadata(fields[labels_idx].metadata().clone());
+    let mut cols = good.columns().to_vec();
+    cols[labels_idx] = Arc::new(bad_labels);
+    let bad_batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap();
+    let hot_table = MemTable::new(hot_cfg, default_limits());
+    let mut hot_app = hot_table.appender();
+    assert!(matches!(
+        hot_app.append_chunk_batch(&bad_batch),
         Err(Error::Schema(_))
     ));
 }

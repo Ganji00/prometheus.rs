@@ -246,6 +246,14 @@ pub fn validate_schema(schema: &Schema) -> Result<Vec<String>> {
                     )));
                 }
             }
+            if let Some((_, vf)) = sub.find("value")
+                && *vf.data_type() != DataType::BinaryView
+            {
+                return Err(Error::InvalidSchema(format!(
+                    "shredded hot label `{}` `value` must be BinaryView",
+                    child.name()
+                )));
+            }
         }
     }
 
@@ -359,5 +367,36 @@ mod tests {
             fields[4] = labels_variant_field(&bad_hot);
             assert!(validate_schema(&Schema::new(fields)).is_err());
         }
+
+        // Non-BinaryView fallback `value` inside a shredded hot label.
+        let bad_hot_field = Field::new(
+            "job",
+            DataType::Struct(Fields::from(vec![
+                Field::new("value", DataType::Binary, true),
+                Field::new("typed_value", DataType::Utf8View, true),
+            ])),
+            false,
+        );
+        let bad_shredded = Field::new(
+            COL_LABELS,
+            DataType::Struct(Fields::from(vec![
+                Field::new("metadata", DataType::BinaryView, false),
+                Field::new("value", DataType::BinaryView, true),
+                Field::new(
+                    "typed_value",
+                    DataType::Struct(Fields::from(vec![bad_hot_field])),
+                    true,
+                ),
+            ])),
+            false,
+        )
+        .with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_owned(),
+            PARQUET_VARIANT_EXT_NAME.to_owned(),
+        )]));
+        let mut bad_shredded_fields: Vec<Field> =
+            valid.fields().iter().map(|f| f.as_ref().clone()).collect();
+        bad_shredded_fields[4] = bad_shredded;
+        assert!(validate_schema(&Schema::new(bad_shredded_fields)).is_err());
     }
 }
