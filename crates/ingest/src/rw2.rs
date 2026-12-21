@@ -14,7 +14,6 @@
 //! Direct-to-Arrow decoder for Prometheus Remote Write 2.0 (`io.prometheus.write.v2.Request`).
 
 use prometheus_schema::{COL_NAME, ChunkBatchBuilder, Sample};
-use prost::Message;
 
 use crate::decompress::{
     Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, Decompressor,
@@ -23,6 +22,7 @@ use crate::decompress::{
 use crate::error::IngestError;
 use crate::proto::write_v2;
 use crate::schema::{IngestBatch, IngestConfig, IngestStats};
+use crate::wire;
 
 /// HTTP response header reporting written float samples per Remote Write 2.0.
 pub const HEADER_WRITTEN_SAMPLES: &str = "X-Prometheus-Remote-Write-Samples-Written";
@@ -31,12 +31,22 @@ pub const HEADER_WRITTEN_HISTOGRAMS: &str = "X-Prometheus-Remote-Write-Histogram
 /// HTTP response header reporting written exemplars per Remote Write 2.0.
 pub const HEADER_WRITTEN_EXEMPLARS: &str = "X-Prometheus-Remote-Write-Exemplars-Written";
 
-/// Maximum symbol-table `Vec` capacity retained between calls on [`Rw2Decoder`].
+/// Maximum symbol classification cache and offset capacity retained between calls on [`Rw2Decoder`].
 const MAX_RETAINED_SYMBOLS: usize = 4096;
-/// Maximum `TimeSeries` `Vec` capacity retained between calls on [`Rw2Decoder`].
+/// Maximum UTF-8 symbol arena byte capacity retained between calls on [`Rw2Decoder`] (64 KiB).
+const MAX_RETAINED_SYMBOL_BYTES: usize = 64 * 1024;
+/// Maximum `TimeSeries` span `Vec` capacity retained between calls on [`Rw2Decoder`].
 const MAX_RETAINED_SERIES: usize = 4096;
 /// Maximum per-series label scratch capacity retained between calls on [`Rw2Decoder`].
 const MAX_RETAINED_LABELS: usize = 128;
+/// Maximum per-series sample scratch capacity retained between calls on [`Rw2Decoder`].
+const MAX_RETAINED_SAMPLES: usize = 4096;
+
+const SYM_UNCLASSIFIED: u8 = 0;
+const SYM_NORMAL: u8 = 1;
+const SYM_NAME: u8 = 2;
+const SYM_REPLICA: u8 = 3;
+const SYM_EMPTY: u8 = 4;
 
 /// Standard Remote Write 2.0 response accounting headers derived from [`IngestStats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,15 +126,379 @@ impl Rw2Config {
     }
 }
 
+/// Abstracts the reusable wire [`wire::SymbolArena`] and owned `write_v2::Request` symbols.
+trait SymbolTable {
+    fn len(&self) -> usize;
+    fn get_str(&self, idx: usize) -> &str;
+}
+
+impl SymbolTable for wire::SymbolArena {
+    #[inline]
+    fn len(&self) -> usize {
+        wire::SymbolArena::len(self)
+    }
+
+    #[inline]
+    fn get_str(&self, idx: usize) -> &str {
+        self.get(idx)
+    }
+}
+
+impl SymbolTable for [String] {
+    #[inline]
+    fn len(&self) -> usize {
+        <[String]>::len(self)
+    }
+
+    #[inline]
+    fn get_str(&self, idx: usize) -> &str {
+        self[idx].as_str()
+    }
+}
+
+/// Reusable scratch buffers kept separate from [`Decompressor`] so wire bytes can be scanned
+/// directly from the decompressed buffer without intermediate `prost` message allocations.
+#[derive(Default)]
+struct Rw2Scratch {
+    symbols: wire::SymbolArena,
+    ts_spans: Vec<(usize, usize)>,
+    raw_label_refs: Vec<u32>,
+    label_pairs: Vec<(u32, u32)>,
+    unsorted_keys: Vec<u32>,
+    samples: Vec<Sample>,
+    /// Lazy per-symbol key classification (`SYM_*`) reset once per request.
+    sym_class: Vec<u8>,
+}
+
+impl Rw2Scratch {
+    fn reset(&mut self) {
+        self.symbols
+            .reset(MAX_RETAINED_SYMBOL_BYTES, MAX_RETAINED_SYMBOLS);
+        self.ts_spans.clear();
+        if self.ts_spans.capacity() > MAX_RETAINED_SERIES {
+            self.ts_spans.shrink_to(MAX_RETAINED_SERIES);
+        }
+        self.raw_label_refs.clear();
+        if self.raw_label_refs.capacity() > MAX_RETAINED_LABELS * 2 {
+            self.raw_label_refs.shrink_to(MAX_RETAINED_LABELS * 2);
+        }
+        self.label_pairs.clear();
+        if self.label_pairs.capacity() > MAX_RETAINED_LABELS {
+            self.label_pairs.shrink_to(MAX_RETAINED_LABELS);
+        }
+        self.unsorted_keys.clear();
+        if self.unsorted_keys.capacity() > MAX_RETAINED_LABELS {
+            self.unsorted_keys.shrink_to(MAX_RETAINED_LABELS);
+        }
+        self.samples.clear();
+        if self.samples.capacity() > MAX_RETAINED_SAMPLES {
+            self.samples.shrink_to(MAX_RETAINED_SAMPLES);
+        }
+        self.sym_class.clear();
+        if self.sym_class.capacity() > MAX_RETAINED_SYMBOLS {
+            self.sym_class.shrink_to(MAX_RETAINED_SYMBOLS);
+        }
+    }
+
+    fn decode_protobuf_bytes(
+        &mut self,
+        ingest: &IngestConfig,
+        raw: &[u8],
+    ) -> Result<IngestBatch, IngestError> {
+        self.symbols.prepare();
+        self.ts_spans.clear();
+        wire::scan_request(raw, &mut self.symbols, &mut self.ts_spans)?;
+
+        if !self.symbols.is_empty() && !self.symbols.get(0).is_empty() {
+            return Err(IngestError::InvalidRequest(
+                "symbols[0] must be the empty string per RW 2.0 specification".to_owned(),
+            ));
+        }
+
+        let sym_len = self.symbols.len();
+        self.sym_class.clear();
+        self.sym_class.resize(sym_len, SYM_UNCLASSIFIED);
+
+        let mut stats = IngestStats {
+            series: self.ts_spans.len() as u64,
+            ..IngestStats::default()
+        };
+        let mut builder = ChunkBatchBuilder::new(ingest.schema().clone());
+
+        for ts_idx in 0..self.ts_spans.len() {
+            let (start, end) = self.ts_spans[ts_idx];
+            let parsed = wire::parse_timeseries(
+                ts_idx,
+                &raw[start..end],
+                sym_len,
+                &mut self.raw_label_refs,
+                &mut self.samples,
+            )?;
+
+            // Mirror Go storage/remote/write_handler.go: every TimeSeries must carry at least one
+            // float sample or native histogram (exemplar-only series are rejected, while mixed
+            // samples + histograms are allowed).
+            if self.samples.is_empty() && parsed.histograms == 0 {
+                return Err(IngestError::InvalidRequest(format!(
+                    "timeseries[{ts_idx}] must contain at least one sample or histogram"
+                )));
+            }
+            stats.skipped_histograms += parsed.histograms;
+            stats.skipped_exemplars += parsed.exemplars;
+
+            let name_sym = validate_and_prepare_labels_inner(
+                ts_idx,
+                ingest,
+                &self.raw_label_refs,
+                &self.symbols,
+                &mut self.sym_class,
+                &mut self.label_pairs,
+                &mut self.unsorted_keys,
+            )?;
+
+            if let Some((help_ref, unit_ref)) = parsed.metadata {
+                validate_metadata_refs(ts_idx, help_ref, unit_ref, sym_len)?;
+            }
+            if let Some(err) = parsed.exemplar_err {
+                return Err(err);
+            }
+
+            if self.samples.is_empty() {
+                continue;
+            }
+
+            let name = self.symbols.get(name_sym as usize);
+            builder.push_series(
+                name,
+                self.label_pairs.iter().map(|&(k_sym, v_sym)| {
+                    (
+                        self.symbols.get(k_sym as usize),
+                        self.symbols.get(v_sym as usize),
+                    )
+                }),
+                self.samples.iter().copied(),
+            )?;
+        }
+
+        let built = builder.finish()?;
+        // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
+        // identical timestamps within a series.
+        stats.written_samples = built.meta.sample_count;
+        Ok(IngestBatch {
+            batch: built.batch,
+            meta: built.meta,
+            stats,
+        })
+    }
+
+    fn decode_request(
+        &mut self,
+        ingest: &IngestConfig,
+        req: &write_v2::Request,
+    ) -> Result<IngestBatch, IngestError> {
+        let symbols = req.symbols.as_slice();
+        if !symbols.is_empty() && !symbols[0].is_empty() {
+            return Err(IngestError::InvalidRequest(
+                "symbols[0] must be the empty string per RW 2.0 specification".to_owned(),
+            ));
+        }
+
+        self.sym_class.clear();
+        self.sym_class.resize(symbols.len(), SYM_UNCLASSIFIED);
+
+        let mut stats = IngestStats {
+            series: req.timeseries.len() as u64,
+            ..IngestStats::default()
+        };
+        let mut builder = ChunkBatchBuilder::new(ingest.schema().clone());
+
+        for (ts_idx, ts) in req.timeseries.iter().enumerate() {
+            // Mirror Go storage/remote/write_handler.go: every TimeSeries must carry at least one
+            // float sample or native histogram (exemplar-only series are rejected, while mixed
+            // samples + histograms are allowed).
+            if ts.samples.is_empty() && ts.histograms.is_empty() {
+                return Err(IngestError::InvalidRequest(format!(
+                    "timeseries[{ts_idx}] must contain at least one sample or histogram"
+                )));
+            }
+            stats.skipped_histograms += ts.histograms.len() as u64;
+            stats.skipped_exemplars += ts.exemplars.len() as u64;
+
+            let name_sym =
+                self.validate_and_prepare_labels(ts_idx, ingest, &ts.labels_refs, symbols)?;
+            validate_metadata_and_exemplars(ts_idx, ts, symbols.len())?;
+
+            if ts.samples.is_empty() {
+                continue;
+            }
+
+            let name = symbols[name_sym as usize].as_str();
+            builder.push_series(
+                name,
+                self.label_pairs.iter().map(|&(k_sym, v_sym)| {
+                    (
+                        symbols[k_sym as usize].as_str(),
+                        symbols[v_sym as usize].as_str(),
+                    )
+                }),
+                ts.samples.iter().map(|s| Sample::new(s.timestamp, s.value)),
+            )?;
+        }
+
+        let built = builder.finish()?;
+        // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
+        // identical timestamps within a series.
+        stats.written_samples = built.meta.sample_count;
+        Ok(IngestBatch {
+            batch: built.batch,
+            meta: built.meta,
+            stats,
+        })
+    }
+
+    fn validate_and_prepare_labels<S: SymbolTable + ?Sized>(
+        &mut self,
+        ts_idx: usize,
+        ingest: &IngestConfig,
+        labels_refs: &[u32],
+        symbols: &S,
+    ) -> Result<u32, IngestError> {
+        validate_and_prepare_labels_inner(
+            ts_idx,
+            ingest,
+            labels_refs,
+            symbols,
+            &mut self.sym_class,
+            &mut self.label_pairs,
+            &mut self.unsorted_keys,
+        )
+    }
+}
+
+/// Validates `labels_refs`, checks for duplicate label names and missing `__name__`,
+/// strips configured HA replica labels and empty values, and writes canonical
+/// `(key_sym, val_sym)` pairs (excluding `__name__`) into `label_pairs`.
+fn validate_and_prepare_labels_inner<S: SymbolTable + ?Sized>(
+    ts_idx: usize,
+    ingest: &IngestConfig,
+    labels_refs: &[u32],
+    symbols: &S,
+    sym_class: &mut [u8],
+    label_pairs: &mut Vec<(u32, u32)>,
+    unsorted_keys: &mut Vec<u32>,
+) -> Result<u32, IngestError> {
+    let (pairs, rem) = labels_refs.as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err(IngestError::InvalidRequest(format!(
+            "timeseries[{ts_idx}] has odd labels_refs length {}",
+            labels_refs.len()
+        )));
+    }
+    let sym_len = symbols.len();
+    let has_replica_labels = !ingest.replica_labels().is_empty();
+
+    label_pairs.clear();
+    let mut prev_raw_key: Option<(u32, &str)> = None;
+    let mut name_sym: Option<u32> = None;
+
+    // Validate all symbol indices, empty label names, and detect duplicates even on stripped
+    // replica/empty labels.
+    let mut seen_all_sorted = true;
+    for &[k_sym, v_sym] in pairs {
+        let k_idx = k_sym as usize;
+        let v_idx = v_sym as usize;
+        if k_idx >= sym_len || v_idx >= sym_len {
+            return Err(IngestError::InvalidRequest(format!(
+                "timeseries[{ts_idx}] label symbol ref ({k_sym}, {v_sym}) out of bounds (symbols len {sym_len})"
+            )));
+        }
+        let key = symbols.get_str(k_idx);
+        let mut cls = sym_class[k_idx];
+        if cls == SYM_UNCLASSIFIED {
+            cls = if key.is_empty() {
+                SYM_EMPTY
+            } else if key == COL_NAME {
+                SYM_NAME
+            } else if has_replica_labels && ingest.is_replica_label(key) {
+                SYM_REPLICA
+            } else {
+                SYM_NORMAL
+            };
+            sym_class[k_idx] = cls;
+        }
+        if cls == SYM_EMPTY {
+            return Err(IngestError::InvalidRequest(format!(
+                "timeseries[{ts_idx}] contains an empty label name"
+            )));
+        }
+        if let Some((prev_sym, prev_key)) = prev_raw_key {
+            if k_sym == prev_sym {
+                return Err(IngestError::InvalidRequest(format!(
+                    "timeseries[{ts_idx}] contains duplicate label name {key:?}"
+                )));
+            }
+            match key.cmp(prev_key) {
+                std::cmp::Ordering::Equal => {
+                    return Err(IngestError::InvalidRequest(format!(
+                        "timeseries[{ts_idx}] contains duplicate label name {key:?}"
+                    )));
+                }
+                std::cmp::Ordering::Less => {
+                    seen_all_sorted = false;
+                }
+                std::cmp::Ordering::Greater => {}
+            }
+        }
+        prev_raw_key = Some((k_sym, key));
+
+        if cls == SYM_NAME {
+            if v_sym == 0 || symbols.get_str(v_idx).is_empty() {
+                return Err(IngestError::InvalidRequest(format!(
+                    "timeseries[{ts_idx}] has empty {COL_NAME} value"
+                )));
+            }
+            name_sym = Some(v_sym);
+            continue;
+        }
+
+        if cls == SYM_NORMAL && v_sym != 0 && !symbols.get_str(v_idx).is_empty() {
+            label_pairs.push((k_sym, v_sym));
+        }
+    }
+
+    // If labels arrived unsorted, sort symbol indices by string key and re-check for duplicates
+    // across all pairs (including stripped replica/empty labels) without allocating.
+    if !seen_all_sorted {
+        unsorted_keys.clear();
+        unsorted_keys.extend(pairs.iter().map(|&[k_sym, _]| k_sym));
+        unsorted_keys.sort_unstable_by(|&a, &b| {
+            symbols.get_str(a as usize).cmp(symbols.get_str(b as usize))
+        });
+        for win in unsorted_keys.windows(2) {
+            if win[0] == win[1]
+                || symbols.get_str(win[0] as usize) == symbols.get_str(win[1] as usize)
+            {
+                let dup = symbols.get_str(win[0] as usize);
+                return Err(IngestError::InvalidRequest(format!(
+                    "timeseries[{ts_idx}] contains duplicate label name {dup:?}"
+                )));
+            }
+        }
+    }
+
+    name_sym.ok_or_else(|| {
+        IngestError::InvalidRequest(format!(
+            "timeseries[{ts_idx}] is missing required {COL_NAME} label"
+        ))
+    })
+}
+
 /// Reusable Remote Write 2.0 decoder converting HTTP/protobuf payloads directly
 /// into canonical `chunk_hot_variant_v1` Apache Arrow `RecordBatch`es.
 pub struct Rw2Decoder {
     config: Rw2Config,
     decompressor: Decompressor,
-    /// Reusable prost message buffer so `Vec` allocations inside `Request` are recycled.
-    proto_req: write_v2::Request,
-    /// Reusable per-series scratch for validated `(key_sym, val_sym)` pairs.
-    label_pairs: Vec<(u32, u32)>,
+    scratch: Rw2Scratch,
 }
 
 impl Default for Rw2Decoder {
@@ -140,8 +514,7 @@ impl Rw2Decoder {
         Self {
             config,
             decompressor: Decompressor::new(),
-            proto_req: write_v2::Request::default(),
-            label_pairs: Vec::new(),
+            scratch: Rw2Scratch::default(),
         }
     }
 
@@ -175,24 +548,18 @@ impl Rw2Decoder {
         encoding: Compression,
         compressed: &[u8],
     ) -> Result<IngestBatch, IngestError> {
-        let merge_res = {
-            let raw = self.decompressor.decompress(
-                encoding,
-                compressed,
-                self.config.max_compressed_bytes,
-                self.config.max_decoded_bytes,
-                self.config.max_zstd_window_bytes,
-            )?;
-            self.proto_req.clear();
-            self.proto_req.merge(raw)
-        };
-        // Release raw wire bytes immediately and trim oversized buffers after spikes.
+        let raw = self.decompressor.decompress(
+            encoding,
+            compressed,
+            self.config.max_compressed_bytes,
+            self.config.max_decoded_bytes,
+            self.config.max_zstd_window_bytes,
+        )?;
+        let result = self.scratch.decode_protobuf_bytes(&self.config.ingest, raw);
+        // Release raw wire bytes immediately and trim oversized scratch buffers after spikes.
         self.decompressor.trim_buffers();
-        if let Err(e) = merge_res {
-            self.reset_scratch();
-            return Err(IngestError::ProtoDecode(e.to_string()));
-        }
-        self.decode_merged_request()
+        self.scratch.reset();
+        result
     }
 
     /// Decodes an uncompressed protobuf `io.prometheus.write.v2.Request` byte slice.
@@ -202,193 +569,38 @@ impl Rw2Decoder {
                 limit: self.config.max_decoded_bytes,
             });
         }
-        self.proto_req.clear();
-        if let Err(e) = self.proto_req.merge(protobuf) {
-            self.reset_scratch();
-            return Err(IngestError::ProtoDecode(e.to_string()));
-        }
-        self.decode_merged_request()
-    }
-
-    fn decode_merged_request(&mut self) -> Result<IngestBatch, IngestError> {
-        // Move the recycled request out briefly to avoid borrow conflicts with scratch buffers,
-        // then clear and trim it so payloads are never retained while idle and spikes cannot pin
-        // multi-gigabyte capacities.
-        let req = std::mem::take(&mut self.proto_req);
-        let result = self.decode_request(&req);
-        self.proto_req = req;
-        self.reset_scratch();
+        let result = self
+            .scratch
+            .decode_protobuf_bytes(&self.config.ingest, protobuf);
+        self.scratch.reset();
         result
-    }
-
-    fn reset_scratch(&mut self) {
-        self.proto_req.clear();
-        if self.proto_req.symbols.capacity() > MAX_RETAINED_SYMBOLS {
-            self.proto_req.symbols.shrink_to(MAX_RETAINED_SYMBOLS);
-        }
-        if self.proto_req.timeseries.capacity() > MAX_RETAINED_SERIES {
-            self.proto_req.timeseries.shrink_to(MAX_RETAINED_SERIES);
-        }
-        self.label_pairs.clear();
-        if self.label_pairs.capacity() > MAX_RETAINED_LABELS {
-            self.label_pairs.shrink_to(MAX_RETAINED_LABELS);
-        }
     }
 
     /// Converts an already-decoded [`write_v2::Request`] directly into a canonical [`IngestBatch`].
     pub fn decode_request(&mut self, req: &write_v2::Request) -> Result<IngestBatch, IngestError> {
-        let symbols = &req.symbols;
-        if !symbols.is_empty() && !symbols[0].is_empty() {
-            return Err(IngestError::InvalidRequest(
-                "symbols[0] must be the empty string per RW 2.0 specification".to_owned(),
-            ));
-        }
-
-        let mut stats = IngestStats {
-            series: req.timeseries.len() as u64,
-            ..IngestStats::default()
-        };
-
-        for (ts_idx, ts) in req.timeseries.iter().enumerate() {
-            // Mirror Go storage/remote/write_handler.go: every TimeSeries must carry at least one
-            // float sample or native histogram (exemplar-only series are rejected, while mixed
-            // samples + histograms are allowed).
-            if ts.samples.is_empty() && ts.histograms.is_empty() {
-                return Err(IngestError::InvalidRequest(format!(
-                    "timeseries[{ts_idx}] must contain at least one sample or histogram"
-                )));
-            }
-            stats.skipped_histograms += ts.histograms.len() as u64;
-            stats.skipped_exemplars += ts.exemplars.len() as u64;
-        }
-
-        let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema().clone());
-
-        for (ts_idx, ts) in req.timeseries.iter().enumerate() {
-            let name_sym = self.validate_and_prepare_labels(ts_idx, &ts.labels_refs, symbols)?;
-            validate_metadata_and_exemplars(ts_idx, ts, symbols.len())?;
-
-            if ts.samples.is_empty() {
-                continue;
-            }
-
-            let name = symbols[name_sym as usize].as_str();
-            builder.push_series(
-                name,
-                self.label_pairs.iter().map(|&(k_sym, v_sym)| {
-                    (
-                        symbols[k_sym as usize].as_str(),
-                        symbols[v_sym as usize].as_str(),
-                    )
-                }),
-                ts.samples.iter().map(|s| Sample::new(s.timestamp, s.value)),
-            )?;
-        }
-
-        let built = builder.finish()?;
-        // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
-        // identical timestamps within a series.
-        stats.written_samples = built.meta.sample_count;
-        Ok(IngestBatch {
-            batch: built.batch,
-            meta: built.meta,
-            stats,
-        })
+        let result = self.scratch.decode_request(&self.config.ingest, req);
+        self.scratch.reset();
+        result
     }
+}
 
-    /// Validates `labels_refs`, checks for duplicate label names and missing `__name__`,
-    /// strips configured HA replica labels and empty values, and leaves canonical
-    /// `(key_sym, val_sym)` pairs (excluding `__name__`) in `self.label_pairs`.
-    fn validate_and_prepare_labels(
-        &mut self,
-        ts_idx: usize,
-        labels_refs: &[u32],
-        symbols: &[String],
-    ) -> Result<u32, IngestError> {
-        let (pairs, rem) = labels_refs.as_chunks::<2>();
-        if !rem.is_empty() {
-            return Err(IngestError::InvalidRequest(format!(
-                "timeseries[{ts_idx}] has odd labels_refs length {}",
-                labels_refs.len()
-            )));
-        }
-        let sym_len = symbols.len();
-
-        self.label_pairs.clear();
-        let mut prev_raw_key: Option<&str> = None;
-        let mut name_sym: Option<u32> = None;
-
-        // Validate all symbol indices, empty label names, and detect duplicates even on stripped
-        // replica/empty labels.
-        let mut seen_all_sorted = true;
-        for &[k_sym, v_sym] in pairs {
-            let k_idx = k_sym as usize;
-            let v_idx = v_sym as usize;
-            if k_idx >= sym_len || v_idx >= sym_len {
-                return Err(IngestError::InvalidRequest(format!(
-                    "timeseries[{ts_idx}] label symbol ref ({k_sym}, {v_sym}) out of bounds (symbols len {sym_len})"
-                )));
-            }
-            let key = symbols[k_idx].as_str();
-            let val = symbols[v_idx].as_str();
-            if key.is_empty() {
-                return Err(IngestError::InvalidRequest(format!(
-                    "timeseries[{ts_idx}] contains an empty label name"
-                )));
-            }
-            if let Some(prev) = prev_raw_key {
-                match key.cmp(prev) {
-                    std::cmp::Ordering::Equal => {
-                        return Err(IngestError::InvalidRequest(format!(
-                            "timeseries[{ts_idx}] contains duplicate label name {key:?}"
-                        )));
-                    }
-                    std::cmp::Ordering::Less => {
-                        seen_all_sorted = false;
-                    }
-                    std::cmp::Ordering::Greater => {}
-                }
-            }
-            prev_raw_key = Some(key);
-
-            if key == COL_NAME {
-                if val.is_empty() {
-                    return Err(IngestError::InvalidRequest(format!(
-                        "timeseries[{ts_idx}] has empty {COL_NAME} value"
-                    )));
-                }
-                name_sym = Some(v_sym);
-                continue;
-            }
-
-            if !val.is_empty() && !self.config.ingest.is_replica_label(key) {
-                self.label_pairs.push((k_sym, v_sym));
-            }
-        }
-
-        // If labels arrived unsorted, sort and re-check for duplicate keys across all pairs.
-        if !seen_all_sorted {
-            let mut all_keys: Vec<&str> = pairs
-                .iter()
-                .map(|&[k_sym, _]| symbols[k_sym as usize].as_str())
-                .collect();
-            all_keys.sort_unstable();
-            for win in all_keys.windows(2) {
-                if win[0] == win[1] {
-                    return Err(IngestError::InvalidRequest(format!(
-                        "timeseries[{ts_idx}] contains duplicate label name {:?}",
-                        win[0]
-                    )));
-                }
-            }
-        }
-
-        name_sym.ok_or_else(|| {
-            IngestError::InvalidRequest(format!(
-                "timeseries[{ts_idx}] is missing required {COL_NAME} label"
-            ))
-        })
+fn validate_metadata_refs(
+    ts_idx: usize,
+    help_ref: u32,
+    unit_ref: u32,
+    sym_len: usize,
+) -> Result<(), IngestError> {
+    if (help_ref as usize) >= sym_len {
+        return Err(IngestError::InvalidRequest(format!(
+            "timeseries[{ts_idx}] metadata help_ref {help_ref} out of bounds (symbols len {sym_len})"
+        )));
     }
+    if (unit_ref as usize) >= sym_len {
+        return Err(IngestError::InvalidRequest(format!(
+            "timeseries[{ts_idx}] metadata unit_ref {unit_ref} out of bounds (symbols len {sym_len})"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates symbol-table references in `metadata` and `exemplars` matching Go
@@ -399,18 +611,7 @@ fn validate_metadata_and_exemplars(
     sym_len: usize,
 ) -> Result<(), IngestError> {
     if let Some(meta) = &ts.metadata {
-        if (meta.help_ref as usize) >= sym_len {
-            return Err(IngestError::InvalidRequest(format!(
-                "timeseries[{ts_idx}] metadata help_ref {} out of bounds (symbols len {sym_len})",
-                meta.help_ref
-            )));
-        }
-        if (meta.unit_ref as usize) >= sym_len {
-            return Err(IngestError::InvalidRequest(format!(
-                "timeseries[{ts_idx}] metadata unit_ref {} out of bounds (symbols len {sym_len})",
-                meta.unit_ref
-            )));
-        }
+        validate_metadata_refs(ts_idx, meta.help_ref, meta.unit_ref, sym_len)?;
     }
     for (ex_idx, ex) in ts.exemplars.iter().enumerate() {
         let (pairs, rem) = ex.labels_refs.as_chunks::<2>();
@@ -441,6 +642,7 @@ mod tests {
     use parquet_variant::Variant;
     use parquet_variant_compute::VariantArray;
     use prometheus_schema::{STALE_NAN, hot_variant_schema, is_stale_nan, validate_schema};
+    use prost::Message;
 
     use super::*;
     use crate::decompress::RW2_CONTENT_TYPE;
@@ -813,7 +1015,7 @@ mod tests {
     fn clears_and_trims_scratch_buffers_after_large_or_failed_requests() {
         let mut decoder = Rw2Decoder::default();
 
-        // Repeated 2-byte empty TimeSeries entries grow proto_req.timeseries past
+        // Repeated 2-byte empty TimeSeries entries grow scratch.ts_spans past
         // MAX_RETAINED_SERIES before failing validation with 400.
         let mut spike_pb = Vec::with_capacity((MAX_RETAINED_SERIES + 512) * 2);
         for _ in 0..(MAX_RETAINED_SERIES + 512) {
@@ -826,11 +1028,11 @@ mod tests {
                 .http_status_code(),
             400
         );
-        assert!(decoder.proto_req.timeseries.is_empty());
-        assert!(decoder.proto_req.symbols.is_empty());
-        assert!(decoder.proto_req.timeseries.capacity() <= MAX_RETAINED_SERIES * 2);
+        assert!(decoder.scratch.ts_spans.is_empty());
+        assert!(decoder.scratch.sym_class.is_empty());
+        assert!(decoder.scratch.ts_spans.capacity() <= MAX_RETAINED_SERIES * 2);
 
-        // Successful decode must also clear live proto_req payload before returning.
+        // Successful decode must also clear live scratch buffers before returning.
         let ok_req = make_req(
             &["", "__name__", "up"],
             vec![write_v2::TimeSeries {
@@ -845,8 +1047,169 @@ mod tests {
         );
         let ok_pb = ok_req.encode_to_vec();
         let _ = decoder.decode_protobuf(&ok_pb).unwrap();
-        assert!(decoder.proto_req.symbols.is_empty());
-        assert!(decoder.proto_req.timeseries.is_empty());
+        assert!(decoder.scratch.symbols.is_empty());
+        assert!(decoder.scratch.ts_spans.is_empty());
+        assert!(decoder.scratch.sym_class.is_empty());
+        assert!(decoder.scratch.raw_label_refs.is_empty());
+        assert!(decoder.scratch.samples.is_empty());
+    }
+
+    #[test]
+    fn decodes_wire_edge_cases_out_of_order_unpacked_merged_metadata_and_unknowns() {
+        let mut decoder = Rw2Decoder::default();
+
+        // Build a valid wire Request where:
+        // - Field 5 (TimeSeries) appears BEFORE field 4 (symbols)
+        // - labels_refs are encoded unpacked (wire type 0)
+        // - Sample omits fields (defaults to value=0.0, timestamp=0) and has an unknown field
+        // - Metadata is split across two field-5 submessages (proto3 merge semantics)
+        // - Unknown fields (varint, fixed64, len-delimited, fixed32, nested group) are skipped
+        let mut ts = Vec::new();
+        // Unpacked labels_refs: [1, 2, 3, 4] -> __name__=up, job=api
+        for sym in [1u8, 2, 3, 4] {
+            ts.extend_from_slice(&[0x08, sym]);
+        }
+        // Empty Sample (defaults to ts=0, val=0.0)
+        ts.extend_from_slice(&[0x12, 0x00]);
+        // Sample with ts=1000, val=2.5, unknown field 99 (varint=7)
+        let mut s2 = Vec::new();
+        s2.push(0x09); // tag 1, wire 1 (f64)
+        s2.extend_from_slice(&2.5f64.to_le_bytes());
+        s2.extend_from_slice(&[0x10, 0xe8, 0x07]); // tag 2, varint 1000
+        s2.extend_from_slice(&[0x98, 0x06, 0x07]); // tag 99, wire 0, val 7
+        ts.push(0x12);
+        ts.push(s2.len() as u8);
+        ts.extend_from_slice(&s2);
+        // Merged Metadata: first sets help_ref=3, second sets unit_ref=4.
+        ts.extend_from_slice(&[0x2a, 0x02, 0x18, 0x03]); // tag 5, len 2, tag 3=3
+        ts.extend_from_slice(&[0x2a, 0x02, 0x20, 0x04]); // tag 5, len 2, tag 4=4
+        // Unknown fields on TimeSeries: fixed32 (tag 20, wire 5) + group (tag 21, wire 3..4)
+        ts.extend_from_slice(&[0xa5, 0x01, 1, 2, 3, 4]);
+        ts.extend_from_slice(&[0xab, 0x01, 0x08, 0x01, 0xac, 0x01]);
+
+        let mut req_bytes = Vec::new();
+        // Emit TimeSeries BEFORE symbols.
+        req_bytes.push(0x2a); // tag 5, wire 2
+        req_bytes.push(ts.len() as u8);
+        req_bytes.extend_from_slice(&ts);
+        for sym in ["", "__name__", "up", "job", "api"] {
+            req_bytes.push(0x22); // tag 4, wire 2
+            req_bytes.push(sym.len() as u8);
+            req_bytes.extend_from_slice(sym.as_bytes());
+        }
+
+        let out = decoder.decode_protobuf(&req_bytes).unwrap();
+        assert_eq!(out.batch.num_rows(), 1);
+        assert_eq!(out.stats.written_samples, 2);
+        let samples = out.batch.column(5).as_list::<i32>();
+        let ts_col = samples
+            .values()
+            .as_struct()
+            .column(0)
+            .as_primitive::<TimestampMillisecondType>();
+        let val_col = samples
+            .values()
+            .as_struct()
+            .column(1)
+            .as_primitive::<Float64Type>();
+        assert_eq!(ts_col.values(), &[0, 1000]);
+        assert_eq!(val_col.values(), &[0.0, 2.5]);
+
+        // Merged Metadata whose second submessage sets an out-of-bounds unit_ref must fail with 400.
+        let mut bad_meta_ts = vec![0x0a, 0x02, 0x01, 0x02, 0x12, 0x00];
+        bad_meta_ts.extend_from_slice(&[0x2a, 0x02, 0x18, 0x01]);
+        bad_meta_ts.extend_from_slice(&[0x2a, 0x02, 0x20, 0x63]); // unit_ref = 99
+        let mut bad_meta_req = vec![
+            0x22, 0x00, 0x22, 0x08, b'_', b'_', b'n', b'a', b'm', b'e', b'_', b'_', 0x22, 0x02,
+            b'u', b'p', 0x2a,
+        ];
+        bad_meta_req.push(bad_meta_ts.len() as u8);
+        bad_meta_req.extend_from_slice(&bad_meta_ts);
+        assert_eq!(
+            decoder
+                .decode_protobuf(&bad_meta_req)
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+
+        // Duplicate label name via distinct symbol indices must fail on both sorted and unsorted
+        // label sequences.
+        let dup_distinct_sym = make_req(
+            &["", "__name__", "up", "job", "a", "job", "b"],
+            vec![write_v2::TimeSeries {
+                labels_refs: vec![1, 2, 3, 4, 5, 6],
+                samples: vec![write_v2::Sample {
+                    value: 1.0,
+                    timestamp: 1,
+                    start_timestamp: 0,
+                }],
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            decoder
+                .decode_protobuf(&dup_distinct_sym.encode_to_vec())
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+        assert_eq!(
+            decoder
+                .decode_request(&dup_distinct_sym)
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_wire_payloads_with_proto_decode_400() {
+        let mut decoder = Rw2Decoder::default();
+        let valid_prefix = [
+            0x22, 0x00, // symbols[0] = ""
+            0x22, 0x08, b'_', b'_', b'n', b'a', b'm', b'e', b'_', b'_', // symbols[1]
+            0x22, 0x02, b'u', b'p', // symbols[2]
+        ];
+        let mut invalid_utf8_sym = vec![0x22, 0x02, 0xff, 0xfe];
+        let mut wrong_wt_sym = vec![0x20, 0x01]; // tag 4, wire 0
+        let mut tag_zero = vec![0x00];
+        let mut bad_wire_type = vec![0x26]; // tag 4, wire 6
+        let mut truncated_varint = vec![0x80];
+        let mut truncated_len = vec![0x22, 0x05, b'a', b'b'];
+        let mut unmatched_egroup = vec![0x2c]; // tag 5, wire 4
+        let mut unterminated_group = vec![0x53, 0x08, 0x01]; // tag 10, wire 3, no end group
+        let mut bad_hist_packed_f64 = valid_prefix.to_vec();
+        // TimeSeries with labels [1,2] + Histogram with field 10 (packed f64) of length 3 (not %8).
+        bad_hist_packed_f64.extend_from_slice(&[
+            0x2a, 0x0b, // tag 5, len 11
+            0x0a, 0x02, 0x01, 0x02, // labels_refs
+            0x1a, 0x05, 0x52, 0x03, 0x01, 0x02, 0x03, // histogram tag 3 -> field 10 len 3
+        ]);
+        let mut bad_sample_f64 = valid_prefix.to_vec();
+        bad_sample_f64.extend_from_slice(&[
+            0x2a, 0x09, 0x0a, 0x02, 0x01, 0x02, 0x12, 0x03, 0x09, 0x01, 0x02, // truncated f64
+        ]);
+
+        for bad in [
+            &mut invalid_utf8_sym,
+            &mut wrong_wt_sym,
+            &mut tag_zero,
+            &mut bad_wire_type,
+            &mut truncated_varint,
+            &mut truncated_len,
+            &mut unmatched_egroup,
+            &mut unterminated_group,
+            &mut bad_hist_packed_f64,
+            &mut bad_sample_f64,
+        ] {
+            let err = decoder.decode_protobuf(bad).unwrap_err();
+            assert!(
+                matches!(err, IngestError::ProtoDecode(_)),
+                "expected ProtoDecode for {bad:02x?}, got {err:?}"
+            );
+            assert_eq!(err.http_status_code(), 400);
+        }
     }
 
     #[test]

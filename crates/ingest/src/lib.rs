@@ -21,6 +21,7 @@ mod error;
 pub mod proto;
 mod rw2;
 mod schema;
+mod wire;
 
 pub use decompress::{
     Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, RW2_ACCEPT_ENCODING,
