@@ -1119,10 +1119,11 @@ mod tests {
     fn clears_and_trims_scratch_buffers_after_large_or_failed_requests() {
         let mut decoder = Rw2Decoder::default();
 
-        // Repeated 2-byte empty TimeSeries entries grow scratch.ts_spans past
-        // MAX_RETAINED_SERIES before failing validation with 400.
-        let mut spike_pb = Vec::with_capacity((MAX_RETAINED_SERIES + 512) * 2);
-        for _ in 0..(MAX_RETAINED_SERIES + 512) {
+        // Spike ts_spans past 3x MAX_RETAINED_SERIES so Vec doubling would pin >= 16384 capacity
+        // if shrink_to were omitted, then fail validation with 400.
+        let series_spike = MAX_RETAINED_SERIES * 3;
+        let mut spike_pb = Vec::with_capacity(series_spike * 2);
+        for _ in 0..series_spike {
             spike_pb.extend_from_slice(&[0x2a, 0x00]);
         }
         assert_eq!(
@@ -1134,28 +1135,65 @@ mod tests {
         );
         assert!(decoder.scratch.ts_spans.is_empty());
         assert!(decoder.scratch.sym_class.is_empty());
-        assert!(decoder.scratch.ts_spans.capacity() <= MAX_RETAINED_SERIES * 2);
+        assert!(decoder.scratch.ts_spans.capacity() <= MAX_RETAINED_SERIES);
 
-        // Successful decode must also clear live scratch buffers before returning.
-        let ok_req = make_req(
-            &["", "__name__", "up"],
-            vec![TestTimeSeries {
-                labels_refs: vec![1, 2],
-                samples: vec![TestSample {
-                    value: 1.0,
-                    timestamp: 1_000,
-                    start_timestamp: 0,
-                }],
+        // Spike symbols (> MAX_RETAINED_SYMBOLS and > MAX_RETAINED_SYMBOL_BYTES text), unsorted
+        // labels (> MAX_RETAINED_LABELS pairs), and samples (> MAX_RETAINED_SAMPLES) in one valid
+        // request so every shrink branch in SymbolArena::reset and Rw2Scratch::reset executes.
+        let num_extra_syms = MAX_RETAINED_SYMBOLS + 512;
+        let mut symbols = Vec::with_capacity(num_extra_syms + 4);
+        symbols.push(String::new());
+        symbols.push("__name__".to_owned());
+        symbols.push("up".to_owned());
+        for i in 0..num_extra_syms {
+            // 24 bytes each -> > 110 KiB total symbol text (> MAX_RETAINED_SYMBOL_BYTES = 64 KiB).
+            symbols.push(format!("sym_spike_label_{i:08}"));
+        }
+        // Build 180 unsorted label pairs (> MAX_RETAINED_LABELS = 128) in descending key order.
+        let num_labels = MAX_RETAINED_LABELS + 52;
+        let mut labels_refs = Vec::with_capacity((num_labels + 1) * 2);
+        for i in (0..num_labels).rev() {
+            let sym_idx = (3 + i) as u32;
+            labels_refs.push(sym_idx);
+            labels_refs.push(2);
+        }
+        labels_refs.push(1);
+        labels_refs.push(2);
+
+        let num_samples = MAX_RETAINED_SAMPLES + 512;
+        let samples: Vec<TestSample> = (0..num_samples)
+            .map(|i| TestSample {
+                value: i as f64,
+                timestamp: 1_000 + i as i64,
+                start_timestamp: 0,
+            })
+            .collect();
+        let big_req = TestRequest {
+            symbols,
+            timeseries: vec![TestTimeSeries {
+                labels_refs,
+                samples,
                 ..Default::default()
             }],
-        );
-        let ok_pb = ok_req.encode_to_vec();
-        let _ = decoder.decode_protobuf(&ok_pb).unwrap();
+        };
+        let big_pb = big_req.encode_to_vec();
+        let out = decoder.decode_protobuf(&big_pb).unwrap();
+        assert_eq!(out.stats.written_samples, num_samples as u64);
+
         assert!(decoder.scratch.symbols.is_empty());
+        assert!(decoder.scratch.symbols.text_capacity() <= MAX_RETAINED_SYMBOL_BYTES);
+        assert!(decoder.scratch.symbols.offsets_capacity() <= MAX_RETAINED_SYMBOLS + 1);
         assert!(decoder.scratch.ts_spans.is_empty());
         assert!(decoder.scratch.sym_class.is_empty());
+        assert!(decoder.scratch.sym_class.capacity() <= MAX_RETAINED_SYMBOLS);
         assert!(decoder.scratch.raw_label_refs.is_empty());
+        assert!(decoder.scratch.raw_label_refs.capacity() <= MAX_RETAINED_LABELS * 2);
+        assert!(decoder.scratch.label_pairs.is_empty());
+        assert!(decoder.scratch.label_pairs.capacity() <= MAX_RETAINED_LABELS);
+        assert!(decoder.scratch.unsorted_keys.is_empty());
+        assert!(decoder.scratch.unsorted_keys.capacity() <= MAX_RETAINED_LABELS);
         assert!(decoder.scratch.samples.is_empty());
+        assert!(decoder.scratch.samples.capacity() <= MAX_RETAINED_SAMPLES);
     }
 
     #[test]

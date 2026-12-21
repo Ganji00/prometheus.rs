@@ -1052,4 +1052,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn trim_buffers_shrinks_oversized_decompressed_buffer_and_reuses_cleanly() {
+        let mut dec = Decompressor::new();
+        let large = vec![b'x'; MAX_RETAINED_BUF_BYTES + 512 * 1024];
+        let compressed = snap::raw::Encoder::new().compress_vec(&large).unwrap();
+
+        let out = dec
+            .decompress(
+                Compression::Snappy,
+                &compressed,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap();
+        assert_eq!(out.len(), large.len());
+        assert!(dec.buf.capacity() > MAX_RETAINED_BUF_BYTES);
+
+        dec.trim_buffers();
+        assert!(dec.buf.is_empty());
+        assert!(dec.buf.capacity() <= MAX_RETAINED_BUF_BYTES);
+
+        let small = b"small payload after trim";
+        let small_snappy = snap::raw::Encoder::new().compress_vec(small).unwrap();
+        assert_eq!(
+            dec.decompress(
+                Compression::Snappy,
+                &small_snappy,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap(),
+            small
+        );
+    }
 }

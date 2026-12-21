@@ -213,6 +213,16 @@ impl SymbolArena {
         let end = self.offsets[idx + 1];
         &self.text[start..end]
     }
+
+    #[cfg(test)]
+    pub(crate) fn text_capacity(&self) -> usize {
+        self.text.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offsets_capacity(&self) -> usize {
+        self.offsets.capacity()
+    }
 }
 
 /// Scans top-level fields of `io.prometheus.write.v2.Request`, copying validated UTF-8 `symbols`
