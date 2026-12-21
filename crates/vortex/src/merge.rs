@@ -474,8 +474,18 @@ pub fn merge_overlapping_batches(
         return Ok(empty_built_batch(target_schema, &hot_labels));
     }
 
-    let estimated_rows: usize = views.iter().map(|v| v.num_rows).sum();
-    let estimated_samples: usize = views.iter().map(|v| v.sample_ts.len()).sum();
+    let estimated_rows: usize = views
+        .iter()
+        .fold(0usize, |acc, v| acc.saturating_add(v.num_rows));
+    // Count only the active offset span so sliced `ListArray` batches (which keep the unsliced
+    // backing `values` buffer) do not over-allocate. Cap at `i32::MAX`, the `ListArray` limit.
+    let estimated_samples: usize = views
+        .iter()
+        .fold(0usize, |acc, v| {
+            let active = (v.sample_offsets[v.num_rows] as usize) - (v.sample_offsets[0] as usize);
+            acc.saturating_add(active)
+        })
+        .min(i32::MAX as usize);
 
     let mut heap = BinaryHeap::with_capacity(views.len());
     for batch_idx in 0..views.len() {
@@ -584,17 +594,18 @@ pub fn merge_overlapping_batches(
         file_max_ts = file_max_ts.max(series_samples[total - 1].timestamp_ms);
 
         for chunk in series_samples.chunks(cap) {
+            let next_offset = i32::try_from(out_sample_ts.len().saturating_add(chunk.len()))
+                .map_err(|_| {
+                    prometheus_schema::Error::InvalidData(
+                        "total samples in merged batch exceed i32::MAX".to_owned(),
+                    )
+                })?;
             row_sources.push((src_batch, src_row));
             out_series_ids.push(sid);
             out_min_ts.push(chunk[0].timestamp_ms);
             out_max_ts.push(chunk[chunk.len() - 1].timestamp_ms);
             out_sample_ts.extend(chunk.iter().map(|s| s.timestamp_ms));
             out_sample_vals.extend(chunk.iter().map(|s| s.value));
-            let next_offset = i32::try_from(out_sample_ts.len()).map_err(|_| {
-                prometheus_schema::Error::InvalidData(
-                    "total samples in merged batch exceed i32::MAX".to_owned(),
-                )
-            })?;
             out_offsets.push(next_offset);
         }
     }
