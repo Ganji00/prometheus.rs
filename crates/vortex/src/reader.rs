@@ -24,10 +24,12 @@ use prometheus_schema::{
     COL_LABELS, Error as SchemaError, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS, META_LAYOUT,
     META_SCHEMA_VERSION, SCHEMA_VERSION, validate_schema,
 };
+use vortex::array::arrays::chunked::ChunkedArrayExt;
+use vortex::array::arrays::masked::MaskedArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::variant::VariantArraySlotsExt;
-use vortex::array::arrays::{Struct, Variant};
-use vortex::array::{ArrayRef as VxArrayRef, VortexSessionExecute};
+use vortex::array::arrays::{Chunked, Masked, StructArray, Variant};
+use vortex::array::{ArrayRef as VxArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
@@ -80,7 +82,7 @@ pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<
         if arr.is_empty() {
             continue;
         }
-        validate_chunk_hot_labels(&arr, &expected_hot)?;
+        let arr = validate_chunk_hot_labels(arr, &expected_hot, &mut ctx)?;
         let arrow = arr.execute_arrow(Some(&target_field), &mut ctx)?;
         let Some(struct_arr) = arrow.as_struct_opt() else {
             return Err(SchemaError::InvalidSchema(format!(
@@ -159,22 +161,69 @@ fn check_metadata_segment(file: &VortexFile, key: &str, expected: &str) -> Resul
 
 /// Validates shredded hot-label field names/order on a Vortex chunk even for files written without
 /// Prometheus metadata segments, preventing silent positional swaps during Arrow struct export.
-fn validate_chunk_hot_labels(arr: &VxArrayRef, expected_hot: &[String]) -> Result<()> {
-    let Some(struct_arr) = arr.as_opt::<Struct>() else {
-        return Ok(());
-    };
-    let Ok(labels) = struct_arr.unmasked_field_by_name(COL_LABELS) else {
-        return Ok(());
-    };
+///
+/// Fails closed if the chunk is not a struct, lacks [`COL_LABELS`], or carries `labels` in an
+/// unrecognized encoding.
+fn validate_chunk_hot_labels(
+    arr: VxArrayRef,
+    expected_hot: &[String],
+    ctx: &mut ExecutionCtx,
+) -> Result<VxArrayRef> {
+    if !arr.dtype().is_struct() {
+        return Err(SchemaError::InvalidSchema(format!(
+            "vortex chunk root dtype must be a struct, got {}",
+            arr.dtype()
+        ))
+        .into());
+    }
+    let struct_arr = arr.execute::<StructArray>(ctx)?;
+    let labels = struct_arr.unmasked_field_by_name(COL_LABELS).map_err(|_| {
+        SchemaError::InvalidSchema(format!(
+            "vortex chunk struct missing required column `{COL_LABELS}`"
+        ))
+    })?;
+    validate_labels_shredded(labels, expected_hot)?;
+    Ok(struct_arr.into_array())
+}
 
-    let shredded_dtype: Option<&DType> = if let Some(pv) = labels.as_opt::<ParquetVariant>() {
-        pv.typed_value().map(|tv| tv.dtype())
-    } else if let Some(va) = labels.as_opt::<Variant>() {
-        va.shredded().map(|sh| sh.dtype())
-    } else {
+fn validate_labels_shredded(labels: &VxArrayRef, expected_hot: &[String]) -> Result<()> {
+    if let Some(pv) = labels.as_opt::<ParquetVariant>() {
+        return check_shredded_dtype(pv.typed_value().map(|tv| tv.dtype()), expected_hot);
+    }
+    if let Some(va) = labels.as_opt::<Variant>() {
+        return match va.shredded() {
+            Some(sh) => check_shredded_dtype(Some(sh.dtype()), expected_hot),
+            None => validate_labels_shredded(va.core_storage(), expected_hot),
+        };
+    }
+    if let Some(chunked) = labels.as_opt::<Chunked>() {
+        let mut saw_non_empty = false;
+        for chunk in chunked.iter_chunks() {
+            if !chunk.is_empty() {
+                saw_non_empty = true;
+                validate_labels_shredded(chunk, expected_hot)?;
+            }
+        }
+        if !saw_non_empty {
+            return Err(SchemaError::InvalidSchema(format!(
+                "vortex `{COL_LABELS}` chunked array has no non-empty chunks"
+            ))
+            .into());
+        }
         return Ok(());
-    };
+    }
+    if let Some(masked) = labels.as_opt::<Masked>() {
+        return validate_labels_shredded(masked.child(), expected_hot);
+    }
 
+    Err(SchemaError::InvalidSchema(format!(
+        "unsupported Vortex encoding `{}` for `{COL_LABELS}` column",
+        labels.encoding_id()
+    ))
+    .into())
+}
+
+fn check_shredded_dtype(shredded_dtype: Option<&DType>, expected_hot: &[String]) -> Result<()> {
     let actual_hot: Vec<&str> = match shredded_dtype {
         None => Vec::new(),
         Some(DType::Struct(fields, _)) => fields.names().iter().map(|n| n.as_ref()).collect(),
@@ -310,5 +359,105 @@ mod tests {
             matches!(err, crate::Error::Schema(_)),
             "expected Schema error on nullable root struct, got {err:?}"
         );
+    }
+
+    #[test]
+    fn validate_chunk_hot_labels_handles_chunked_and_masked_and_fails_closed() {
+        use vortex::array::arrays::{ChunkedArray, ConstantArray, MaskedArray};
+        use vortex::array::validity::Validity;
+        use vortex::dtype::{FieldNames, Nullability};
+        use vortex::scalar::Scalar;
+
+        let session = default_session();
+        let mut ctx = session.create_execution_ctx();
+        let cfg = SchemaConfig::new(["cluster", "job"]).unwrap();
+        let mut builder = ChunkBatchBuilder::new(cfg);
+        builder
+            .push_series(
+                "up",
+                [("cluster", "prod-eu"), ("job", "api")],
+                [Sample::new(1_000, 1.0)],
+            )
+            .unwrap();
+        let built = builder.finish().unwrap();
+        let schema = built.batch.schema();
+
+        let vx = session
+            .arrow()
+            .from_arrow_record_batch(built.batch, schema.as_ref())
+            .unwrap();
+        let base_struct = vx.clone().execute::<StructArray>(&mut ctx).unwrap();
+        let labels = base_struct
+            .unmasked_field_by_name(COL_LABELS)
+            .unwrap()
+            .clone();
+
+        let expected = vec!["cluster".to_owned(), "job".to_owned()];
+        let swapped = vec!["job".to_owned(), "cluster".to_owned()];
+
+        // Chunked root struct is executed and validated rather than skipped.
+        let chunked_root = ChunkedArray::try_new(vec![vx.clone(), vx], base_struct.dtype().clone())
+            .unwrap()
+            .into_array();
+        validate_chunk_hot_labels(chunked_root.clone(), &expected, &mut ctx).unwrap();
+        let err = validate_chunk_hot_labels(chunked_root, &swapped, &mut ctx).unwrap_err();
+        assert!(matches!(err, crate::Error::Schema(_)));
+
+        // Chunked and Masked `labels` encodings are traversed and validated.
+        let chunked_labels =
+            ChunkedArray::try_new(vec![labels.clone(), labels.clone()], labels.dtype().clone())
+                .unwrap()
+                .into_array();
+        validate_labels_shredded(&chunked_labels, &expected).unwrap();
+        assert!(matches!(
+            validate_labels_shredded(&chunked_labels, &swapped),
+            Err(crate::Error::Schema(_))
+        ));
+
+        let masked_labels = MaskedArray::try_new(labels, Validity::AllValid, &mut ctx)
+            .unwrap()
+            .into_array();
+        validate_labels_shredded(&masked_labels, &expected).unwrap();
+        assert!(matches!(
+            validate_labels_shredded(&masked_labels, &swapped),
+            Err(crate::Error::Schema(_))
+        ));
+
+        // Non-struct chunk root must fail closed with `Error::Schema`.
+        let non_struct = ConstantArray::new(Scalar::from(1u64), 1).into_array();
+        assert!(matches!(
+            validate_chunk_hot_labels(non_struct, &expected, &mut ctx),
+            Err(crate::Error::Schema(_))
+        ));
+
+        // Struct missing `labels` column must fail closed with `Error::Schema`.
+        let missing_labels = StructArray::try_new(
+            FieldNames::from(["other"]),
+            vec![ConstantArray::new(Scalar::from(1u64), 1).into_array()],
+            1,
+            Validity::NonNullable,
+        )
+        .unwrap()
+        .into_array();
+        assert!(matches!(
+            validate_chunk_hot_labels(missing_labels, &expected, &mut ctx),
+            Err(crate::Error::Schema(_))
+        ));
+
+        // Unrecognized `labels` encoding (Constant Variant) must fail closed with `Error::Schema`.
+        let const_variant =
+            ConstantArray::new(Scalar::null(DType::Variant(Nullability::Nullable)), 1).into_array();
+        let bad_labels_struct = StructArray::try_new(
+            FieldNames::from([COL_LABELS]),
+            vec![const_variant],
+            1,
+            Validity::NonNullable,
+        )
+        .unwrap()
+        .into_array();
+        assert!(matches!(
+            validate_chunk_hot_labels(bad_labels_struct, &expected, &mut ctx),
+            Err(crate::Error::Schema(_))
+        ));
     }
 }
