@@ -19,7 +19,6 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{Field, Schema};
-use futures_util::TryStreamExt;
 use prometheus_schema::{
     COL_LABELS, Error as SchemaError, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS, META_LAYOUT,
     META_SCHEMA_VERSION, SCHEMA_VERSION, validate_schema,
@@ -29,6 +28,7 @@ use vortex::array::arrays::masked::MaskedArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::variant::VariantArraySlotsExt;
 use vortex::array::arrays::{Chunked, Masked, StructArray, Variant};
+use vortex::array::stream::ArrayStreamExt;
 use vortex::array::{ArrayRef as VxArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::ByteBuffer;
@@ -73,12 +73,17 @@ pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<
     let expected_hot = validate_schema(schema)?;
     validate_file_layout(file, schema, &expected_hot)?;
 
-    let mut stream = file.scan()?.into_array_stream()?;
+    let all = file.scan()?.into_array_stream()?.read_all().await?;
+    let chunks: Vec<VxArrayRef> = if let Some(chunked) = all.as_opt::<Chunked>() {
+        chunked.iter_chunks().cloned().collect()
+    } else {
+        vec![all]
+    };
     let schema_ref = Arc::new(schema.clone());
     let target_field = Field::new_struct("", schema.fields().clone(), false);
     let mut ctx = file.session().create_execution_ctx();
-    let mut out = Vec::new();
-    while let Some(arr) = stream.try_next().await? {
+    let mut out = Vec::with_capacity(chunks.len());
+    for arr in chunks {
         if arr.is_empty() {
             continue;
         }

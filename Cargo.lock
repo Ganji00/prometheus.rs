@@ -3336,7 +3336,6 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "arrow-select",
- "futures-util",
  "parquet-variant",
  "parquet-variant-compute",
  "prometheus-schema",

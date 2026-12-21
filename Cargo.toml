@@ -38,7 +38,6 @@ arrow-buffer = "60.2.0"
 arrow-schema = "60.2.0"
 arrow-select = "60.2.0"
 benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", tag = "v0.1.0" }
-futures-util = { version = "0.3", default-features = false }
 parquet-variant = "60.2.0"
 parquet-variant-compute = "60.2.0"
 thiserror = "2.0"
