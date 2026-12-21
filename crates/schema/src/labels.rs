@@ -103,7 +103,9 @@ impl MetadataColumn {
                     for name in &names {
                         writer.upsert_field_name(name);
                     }
-                    ends.push(writer.finish());
+                    let end = writer.finish();
+                    check_view_buffer_len("label name dictionaries", end)?;
+                    ends.push(end);
                     dict_by_names.insert(names.clone(), ends.len() - 1);
                     ends.len() - 1
                 }
@@ -112,7 +114,6 @@ impl MetadataColumn {
         }
 
         let bytes = Buffer::from_vec(writer.into_inner());
-        check_view_buffer_len("label name dictionaries", bytes.len())?;
         Ok(Self {
             bytes,
             ends,
