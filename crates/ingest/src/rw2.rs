@@ -1327,26 +1327,66 @@ mod tests {
         assert!(err.to_string().contains("unit_ref"), "got: {err}");
 
         // Duplicate label name via distinct symbol indices must fail on both sorted and unsorted
-        // label sequences.
-        let dup_distinct_sym = make_req(
-            &["", "__name__", "up", "job", "a", "job", "b"],
-            vec![TestTimeSeries {
-                labels_refs: vec![1, 2, 3, 4, 5, 6],
-                samples: vec![TestSample {
-                    value: 1.0,
-                    timestamp: 1,
-                    start_timestamp: 0,
+        // label sequences (including stripped replica labels).
+        let mut replica_decoder = Rw2Decoder::new(
+            Rw2Config::default().with_ingest(
+                IngestConfig::default()
+                    .with_replica_labels(["replica"])
+                    .unwrap(),
+            ),
+        );
+        for dup_req in [
+            make_req(
+                &["", "__name__", "up", "job", "a", "job", "b"],
+                vec![TestTimeSeries {
+                    labels_refs: vec![1, 2, 3, 4, 5, 6],
+                    samples: vec![TestSample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
                 }],
-                ..Default::default()
-            }],
-        );
-        assert_eq!(
-            decoder
-                .decode_protobuf(&dup_distinct_sym.encode_to_vec())
-                .unwrap_err()
-                .http_status_code(),
-            400
-        );
+            ),
+            make_req(
+                &["", "__name__", "up", "job", "a", "job", "b"],
+                vec![TestTimeSeries {
+                    // Unsorted: job, __name__, job (distinct symbol indices 3 and 5).
+                    labels_refs: vec![3, 4, 1, 2, 5, 6],
+                    samples: vec![TestSample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                }],
+            ),
+            make_req(
+                &["", "__name__", "up", "replica", "a", "replica", "b"],
+                vec![TestTimeSeries {
+                    // Unsorted stripped replica duplicates via distinct symbol indices 3 and 5.
+                    labels_refs: vec![3, 4, 1, 2, 5, 6],
+                    samples: vec![TestSample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                }],
+            ),
+        ] {
+            let err = replica_decoder
+                .decode_protobuf(&dup_req.encode_to_vec())
+                .unwrap_err();
+            assert!(
+                matches!(err, IngestError::InvalidRequest(_)),
+                "got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("duplicate label name"),
+                "got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -1742,8 +1782,85 @@ mod tests {
         assert_eq!(min_ts.value(0), 1_000);
         assert_eq!(min_ts.value(1), 2_000);
         let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
-        assert!(!decode_row_labels(&out.batch, &hot, 0).contains_key("empty_lbl"));
-        assert!(!decode_row_labels(&out.batch, &hot, 1).contains_key("empty_lbl"));
+        let expected_valid = BTreeMap::from([("job".to_owned(), "api".to_owned())]);
+        assert_eq!(decode_row_labels(&out.batch, &hot, 0), expected_valid);
+        assert_eq!(decode_row_labels(&out.batch, &hot, 1), expected_valid);
+    }
+
+    #[test]
+    fn isolates_sym_class_across_requests_and_handles_nonzero_empty_symbols() {
+        let cfg = Rw2Config::default().with_ingest(
+            IngestConfig::default()
+                .with_replica_labels(["replica"])
+                .unwrap(),
+        );
+        let mut decoder = Rw2Decoder::new(cfg);
+
+        // Request 1: index 1 = __name__, index 3 = replica, index 5 = job.
+        let req1 = make_req(
+            &["", "__name__", "m1", "replica", "ha-0", "job", "api1"],
+            vec![TestTimeSeries {
+                labels_refs: vec![1, 2, 5, 6, 3, 4],
+                samples: vec![TestSample {
+                    value: 1.0,
+                    timestamp: 1_000,
+                    start_timestamp: 0,
+                }],
+                ..Default::default()
+            }],
+        );
+        let out1 = decoder.decode_protobuf(&req1.encode_to_vec()).unwrap();
+        let hot = validate_schema(out1.batch.schema().as_ref()).unwrap();
+        assert_eq!(out1.batch.column(0).as_string_view().value(0), "m1");
+        assert_eq!(
+            decode_row_labels(&out1.batch, &hot, 0),
+            BTreeMap::from([("job".to_owned(), "api1".to_owned())])
+        );
+
+        // Request 2 swaps all key symbol indices (1 = job, 3 = __name__, 5 = replica) and places
+        // an empty string at non-zero symbol index 7.
+        let req2 = make_req(
+            &[
+                "", "job", "api2", "__name__", "m2", "replica", "ha-1", "", "dropped",
+            ],
+            vec![TestTimeSeries {
+                labels_refs: vec![3, 4, 8, 7, 1, 2, 5, 6],
+                samples: vec![TestSample {
+                    value: 2.0,
+                    timestamp: 2_000,
+                    start_timestamp: 0,
+                }],
+                ..Default::default()
+            }],
+        );
+        let out2 = decoder.decode_protobuf(&req2.encode_to_vec()).unwrap();
+        assert_eq!(out2.batch.column(0).as_string_view().value(0), "m2");
+        assert_eq!(
+            decode_row_labels(&out2.batch, &hot, 0),
+            BTreeMap::from([("job".to_owned(), "api2".to_owned())])
+        );
+
+        // Non-zero symbol index holding "" as __name__ value must be rejected with InvalidRequest.
+        let empty_name_nonzero = make_req(
+            &["", "__name__", "job", ""],
+            vec![TestTimeSeries {
+                labels_refs: vec![1, 3],
+                samples: vec![TestSample {
+                    value: 1.0,
+                    timestamp: 1,
+                    start_timestamp: 0,
+                }],
+                ..Default::default()
+            }],
+        );
+        let err = decoder
+            .decode_protobuf(&empty_name_nonzero.encode_to_vec())
+            .unwrap_err();
+        assert!(
+            matches!(err, IngestError::InvalidRequest(_)),
+            "got: {err:?}"
+        );
+        assert!(err.to_string().contains("empty __name__"), "got: {err}");
     }
 
     #[test]
