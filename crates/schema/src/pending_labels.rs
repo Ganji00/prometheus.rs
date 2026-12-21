@@ -25,6 +25,8 @@ pub(crate) struct PendingLabels {
     /// Position of each hot label within its series' labels, `None` when absent.
     hot: Vec<Option<usize>>,
     series: Vec<SeriesSpan>,
+    /// Reused by `push` to rewrite the text of a series with dropped labels.
+    scratch: String,
 }
 
 /// One label in `PendingLabels::text`: the key directly followed by the value.
@@ -98,18 +100,18 @@ impl PendingLabels {
         self.labels.truncate(kept);
         if kept < num_pushed {
             // Rewrite the text of this series, so that dropped labels do not stay in memory.
-            let mut kept_text = String::new();
+            self.scratch.clear();
             for label in &mut self.labels[first..] {
-                let start = name_end + kept_text.len();
-                kept_text.push_str(&text[label.start..label.end]);
+                let start = name_end + self.scratch.len();
+                self.scratch.push_str(&text[label.start..label.end]);
                 *label = LabelSpan {
                     start,
                     key_end: start + (label.key_end - label.start),
-                    end: name_end + kept_text.len(),
+                    end: name_end + self.scratch.len(),
                 };
             }
             self.text.truncate(name_end);
-            self.text.push_str(&kept_text);
+            self.text.push_str(&self.scratch);
         }
 
         let text = self.text.as_str();
