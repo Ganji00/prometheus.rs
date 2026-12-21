@@ -16,7 +16,7 @@
 //! Recommended CLI invocation:
 //! ```sh
 //! mise run bench -p prometheus-ingest --bench rw2_decode -- -- \
-//!   -bench '^Rw2Decode' -benchtime 500ms -count 6 -cpu 2 -benchmem | tee rw2_decode.txt
+//!   -bench '^Rw2Decode' -benchtime 500ms -count 6 -benchmem | tee rw2_decode.txt
 //! ```
 
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ use prost::Message;
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc::new();
 
-fn build_synthetic_rw2_payload(num_series: usize, samples_per_series: usize) -> Vec<u8> {
+fn build_synthetic_rw2_request(num_series: usize, samples_per_series: usize) -> write_v2::Request {
     let mut symbols = vec![String::new()];
     let mut sym_map: HashMap<String, u32> = HashMap::new();
     sym_map.insert(String::new(), 0);
@@ -104,21 +104,58 @@ fn build_synthetic_rw2_payload(num_series: usize, samples_per_series: usize) -> 
         symbols,
         timeseries,
     }
-    .encode_to_vec()
+}
+
+fn bench_config() -> Rw2Config {
+    Rw2Config::default().with_ingest(
+        IngestConfig::default()
+            .with_replica_labels(["replica"])
+            .unwrap(),
+    )
 }
 
 fn main() {
-    let mut suite = Suite::from_env("prometheus_ingest").with_alloc(&ALLOC);
+    let mut suite = Suite::from_env("prometheus-ingest").with_alloc(&ALLOC);
 
     for &(num_series, samples_per_series) in &[(100usize, 1usize), (1_000, 1), (1_000, 4)] {
-        let raw = build_synthetic_rw2_payload(num_series, samples_per_series);
+        let req = build_synthetic_rw2_request(num_series, samples_per_series);
+        let raw = req.encode_to_vec();
         let raw_len = raw.len() as u64;
         let snappy = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
         let zstd = ruzstd::encoding::compress_to_vec(
             raw.as_slice(),
             ruzstd::encoding::CompressionLevel::Fastest,
         );
-        let total_samples = (num_series * samples_per_series) as f64;
+
+        let req_bench_name =
+            format!("Rw2DecodeRequest/series={num_series}/samples_per_series={samples_per_series}");
+        suite = suite.bench(&req_bench_name, move |b| {
+            let mut decoder = Rw2Decoder::new(bench_config());
+            black_box(decoder.decode_request(black_box(&req)).unwrap());
+            b.set_bytes(raw_len);
+            b.report_allocs();
+            b.reset_timer();
+            while b.keep_running() {
+                let out = decoder.decode_request(black_box(&req)).unwrap();
+                black_box(out);
+            }
+        });
+
+        let raw_bench_name = format!(
+            "Rw2Decode/encoding=none/series={num_series}/samples_per_series={samples_per_series}"
+        );
+        suite = suite.bench(&raw_bench_name, move |b| {
+            let mut decoder = Rw2Decoder::new(bench_config());
+            // Warm reusable scratch buffers once so timed iterations measure steady-state cost.
+            black_box(decoder.decode_protobuf(black_box(&raw)).unwrap());
+            b.set_bytes(raw_len);
+            b.report_allocs();
+            b.reset_timer();
+            while b.keep_running() {
+                let out = decoder.decode_protobuf(black_box(&raw)).unwrap();
+                black_box(out);
+            }
+        });
 
         for (enc_name, encoding, payload) in [
             ("snappy", Compression::Snappy, snappy),
@@ -128,29 +165,24 @@ fn main() {
                 "Rw2Decode/encoding={enc_name}/series={num_series}/samples_per_series={samples_per_series}"
             );
             suite = suite.bench(&bench_name, move |b| {
-                let cfg = Rw2Config::default().with_ingest(
-                    IngestConfig::default()
-                        .with_replica_labels(["replica"])
-                        .unwrap(),
-                );
-                let mut decoder = Rw2Decoder::new(cfg);
+                let mut decoder = Rw2Decoder::new(bench_config());
                 // Warm reusable scratch buffers once so timed iterations measure steady-state cost.
                 black_box(
                     decoder
                         .decode_compressed(encoding, black_box(&payload))
                         .unwrap(),
                 );
-                // Measure throughput in decoded protobuf bytes so snappy and zstd MB/s are comparable.
+                // Measure throughput in decoded protobuf bytes so none, snappy, and zstd MB/s are
+                // directly comparable.
                 b.set_bytes(raw_len);
                 b.report_allocs();
+                b.reset_timer();
                 while b.keep_running() {
                     let out = decoder
                         .decode_compressed(encoding, black_box(&payload))
                         .unwrap();
                     black_box(out);
                 }
-                b.report_metric(total_samples, "samples/op");
-                b.report_metric(payload.len() as f64, "wire-B/op");
             });
         }
     }
