@@ -524,3 +524,124 @@ fn validate_bucket_span(mut buf: &[u8]) -> Result<(), IngestError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_varint(buf: &mut Vec<u8>, mut val: u64) {
+        while val >= 0x80 {
+            buf.push((val as u8 & 0x7f) | 0x80);
+            val >>= 7;
+        }
+        buf.push(val as u8);
+    }
+
+    fn push_key(buf: &mut Vec<u8>, tag: u32, wire_type: u8) {
+        push_varint(buf, (u64::from(tag) << 3) | u64::from(wire_type));
+    }
+
+    fn push_len(buf: &mut Vec<u8>, tag: u32, data: &[u8]) {
+        push_key(buf, tag, WIRE_LEN);
+        push_varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+
+    fn push_f64(buf: &mut Vec<u8>, tag: u32, val: f64) {
+        push_key(buf, tag, WIRE_I64);
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    #[test]
+    fn validates_populated_integer_and_float_histograms_and_rejects_malformed() {
+        // BucketSpan with offset (tag 1), length (tag 2), and an unknown varint field (tag 9).
+        let mut span = Vec::new();
+        push_key(&mut span, 1, WIRE_VARINT);
+        push_varint(&mut span, 4);
+        push_key(&mut span, 2, WIRE_VARINT);
+        push_varint(&mut span, 2);
+        push_key(&mut span, 9, WIRE_VARINT);
+        push_varint(&mut span, 1);
+
+        // Populated integer native histogram (packed & unpacked deltas, spans, scalar fields, unknown).
+        let mut int_hist = Vec::new();
+        push_key(&mut int_hist, 1, WIRE_VARINT);
+        push_varint(&mut int_hist, 42); // count_int
+        push_f64(&mut int_hist, 3, 12.5); // sum
+        push_key(&mut int_hist, 4, WIRE_VARINT);
+        push_varint(&mut int_hist, 2); // schema
+        push_f64(&mut int_hist, 5, 0.001); // zero_threshold
+        push_key(&mut int_hist, 6, WIRE_VARINT);
+        push_varint(&mut int_hist, 5); // zero_count_int
+        push_len(&mut int_hist, 8, &span); // negative_spans
+        push_len(&mut int_hist, 9, &[0x02, 0x04]); // packed negative_deltas
+        push_key(&mut int_hist, 9, WIRE_VARINT);
+        push_varint(&mut int_hist, 1); // unpacked negative_deltas
+        push_len(&mut int_hist, 11, &span); // positive_spans
+        push_len(&mut int_hist, 12, &[0x06, 0x08]); // packed positive_deltas
+        push_key(&mut int_hist, 12, WIRE_VARINT);
+        push_varint(&mut int_hist, 3); // unpacked positive_deltas
+        push_key(&mut int_hist, 14, WIRE_VARINT);
+        push_varint(&mut int_hist, 1); // reset_hint
+        push_key(&mut int_hist, 15, WIRE_VARINT);
+        push_varint(&mut int_hist, 1_700_000_000_000); // timestamp
+        push_key(&mut int_hist, 17, WIRE_VARINT);
+        push_varint(&mut int_hist, 1_699_999_000_000); // start_timestamp
+        push_key(&mut int_hist, 99, WIRE_VARINT);
+        push_varint(&mut int_hist, 7); // unknown field
+        validate_histogram(&int_hist).unwrap();
+
+        // Populated float / custom-bucket native histogram (packed & unpacked double fields).
+        let mut float_hist = Vec::new();
+        push_f64(&mut float_hist, 2, 10.5); // count_float
+        push_f64(&mut float_hist, 7, 1.5); // zero_count_float
+        let mut packed_f64 = Vec::new();
+        packed_f64.extend_from_slice(&1.0f64.to_le_bytes());
+        packed_f64.extend_from_slice(&2.0f64.to_le_bytes());
+        push_len(&mut float_hist, 10, &packed_f64); // packed negative_counts
+        push_f64(&mut float_hist, 10, 3.0); // unpacked negative_counts
+        push_len(&mut float_hist, 13, &packed_f64); // packed positive_counts
+        push_f64(&mut float_hist, 13, 4.0); // unpacked positive_counts
+        push_len(&mut float_hist, 16, &packed_f64); // packed custom_values
+        push_f64(&mut float_hist, 16, 0.5); // unpacked custom_values
+        validate_histogram(&float_hist).unwrap();
+
+        // Malformed histogram and BucketSpan payloads must return ProtoDecode.
+        let mut bad_span_wt = Vec::new();
+        push_key(&mut bad_span_wt, 8, WIRE_VARINT);
+        push_varint(&mut bad_span_wt, 1);
+
+        let mut bad_delta_wt = Vec::new();
+        push_f64(&mut bad_delta_wt, 9, 1.0);
+
+        let mut bad_count_wt = Vec::new();
+        push_key(&mut bad_count_wt, 10, WIRE_VARINT);
+        push_varint(&mut bad_count_wt, 1);
+
+        let mut bad_packed_custom = Vec::new();
+        push_len(&mut bad_packed_custom, 16, &[1, 2, 3, 4, 5]); // not % 8
+
+        let mut bad_inner_span_wt = Vec::new();
+        let mut bad_span = Vec::new();
+        push_f64(&mut bad_span, 1, 1.0); // offset expects varint
+        push_len(&mut bad_inner_span_wt, 11, &bad_span);
+
+        let mut bad_inner_span_trunc = Vec::new();
+        push_len(&mut bad_inner_span_trunc, 8, &[0x10, 0x80]); // truncated length varint
+
+        for bad in [
+            bad_span_wt,
+            bad_delta_wt,
+            bad_count_wt,
+            bad_packed_custom,
+            bad_inner_span_wt,
+            bad_inner_span_trunc,
+        ] {
+            let err = validate_histogram(&bad).unwrap_err();
+            assert!(
+                matches!(err, IngestError::ProtoDecode(_)),
+                "expected ProtoDecode for {bad:02x?}, got {err:?}"
+            );
+        }
+    }
+}
