@@ -1,0 +1,28 @@
+[package]
+name = "prometheus-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Experimental in-memory columnar sample storage for Prometheus"
+readme = "README.md"
+keywords = ["prometheus", "storage", "metrics", "timeseries"]
+categories = ["database-implementations"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+prometheus-schema = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+benchfmt = { workspace = true }
+
+[[bench]]
+name = "mem_table"
+harness = false
+
+[lints]
+workspace = true

@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
     "crates/schema",
-    "crates/tsdb",
+    "crates/storage",
     "crates/vortex",
     "monolith",
 ]
@@ -16,7 +16,7 @@ repository = "https://github.com/prometheus-community/prometheus.rs"
 
 [workspace.dependencies]
 prometheus-schema = { version = "0.1.0", path = "crates/schema" }
-prometheus-tsdb = { version = "0.1.0", path = "crates/tsdb" }
+prometheus-storage = { version = "0.1.0", path = "crates/storage" }
 prometheus-vortex = { version = "0.1.0", path = "crates/vortex" }
 # promql-rs is not on crates.io yet. Both crates must come from the same
 # revision so the `promql_parser` types in `SeriesSource::select` match.

@@ -22,7 +22,7 @@ This is an early skeleton and folder layout may evolve as crates land.
 | Path | Scope |
 | :--- | :--- |
 | [`crates/schema`](./crates/schema) | `prometheus-schema` canonical columnar Arrow data model (`chunk_hot_variant_v1`). |
-| [`crates/tsdb`](./crates/tsdb) | `prometheus-tsdb` crate (currently a no-op skeleton). |
+| [`crates/storage`](./crates/storage) | `prometheus-storage` crate with `MemTable`, an in-memory columnar table with atomic commits, hard memory limits, and tenants. No persistent storage yet. |
 | [`crates/vortex`](./crates/vortex) | `prometheus-vortex` local `.vortex` columnar writer and reader. |
 | [`monolith`](./monolith) | Single-node Prometheus binary, `prometheus-monolith`. Currently serves PromQL instant queries via [promql-rs](https://github.com/prometheus-community/promql-rs) over a fake in-memory store. |
 | [`distributed`](./distributed) | Opt-in horizontally scalable components such as ingester, querier, compactor, and ruler (placeholder). |
@@ -47,8 +47,8 @@ The tasks in [`mise.toml`](mise.toml) compile through [mbx](https://mr-boxington
 Use `mise tasks` to list tasks. `mise run fmt-check`, `mise run lint`, `mise run lint-no-default`, `mise run build`, `mise run test`, `mise run test-no-default`, and `mise run check-deps` run the corresponding CI checks, and `mise run ci` runs all of them in CI order; `mise run fmt` formats in place. Extra arguments are forwarded to Cargo, and mise consumes the first `--`, so test-binary and benchmark flags need two separators:
 
 ```sh
-mise run test -p prometheus-tsdb
-mise run test -p prometheus-tsdb -- -- --nocapture
+mise run test -p prometheus-storage
+mise run test -p prometheus-storage -- -- --nocapture
 ```
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for contribution rules, AI accountability expectations, and how to become a maintainer, and [AGENTS.md](./AGENTS.md) for coding agent instructions.

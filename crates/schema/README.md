@@ -17,3 +17,8 @@ Each row holds one chronological sample chunk for a single time series:
 | `labels` | `ParquetVariant` (`arrow.parquet.variant`) | Shredded strictly on configured sorted hot labels; remaining labels stay in the residual Variant binary blob. |
 | `samples` | `List<Struct<timestamp: Timestamp(Millisecond, None), value: Float64>>` (non-null) | Ascending chronological samples; preserves Prometheus `STALE_NAN` (`0x7ff0_0000_0000_0002`) bit patterns. |
 | `histogram` | `Null` (nullable) | Placeholder column for future native histogram support. |
+
+## Building batches
+
+- `ChunkBatchBuilder` takes the samples of one series at a time, and can split its output into several batches.
+- `SeriesBatchBuilder` takes whole sample columns and moves them into the batch without copying. Push the labels of all series first, then write the samples in the order that `sort` returns.
