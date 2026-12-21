@@ -22,11 +22,12 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
 use arrow_array::{
-    Array, ArrayRef, Float64Array, ListArray, NullArray, RecordBatch, StringViewArray, StructArray,
-    TimestampMillisecondArray, UInt64Array,
+    Array, ArrayRef, BinaryViewArray, Float64Array, ListArray, NullArray, RecordBatch,
+    StringViewArray, StructArray, TimestampMillisecondArray, UInt64Array,
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use parquet_variant::Variant;
 use prometheus_schema::{
     BuiltBatch, COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES,
     COL_SERIES_ID, ColumnBounds, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_LAYOUT,
@@ -46,6 +47,8 @@ struct BatchView<'a> {
     series_ids: &'a [u64],
     min_ts: &'a [i64],
     labels_arr: &'a dyn Array,
+    label_metadata: &'a BinaryViewArray,
+    label_value: &'a BinaryViewArray,
     /// Per-hot-label `typed_value` string column in schema sort-key order (parent `typed_value`
     /// and per-label field structs are validated non-null in [`BatchView::try_new`]).
     hot_cols: Vec<&'a StringViewArray>,
@@ -138,6 +141,25 @@ impl<'a> BatchView<'a> {
         let labels_struct = labels_col
             .as_struct_opt()
             .ok_or_else(|| col_type_err(COL_LABELS, "Struct"))?;
+        let label_metadata = labels_struct
+            .column_by_name("metadata")
+            .ok_or_else(|| {
+                Error::InvalidMerge(format!("batch {batch_idx} `labels` missing `metadata`"))
+            })?
+            .as_binary_view_opt()
+            .ok_or_else(|| col_type_err("labels.metadata", "BinaryView"))?;
+        if label_metadata.null_count() > 0 {
+            return Err(Error::InvalidMerge(format!(
+                "batch {batch_idx} `labels.metadata` contains null rows"
+            )));
+        }
+        let label_value = labels_struct
+            .column_by_name("value")
+            .ok_or_else(|| {
+                Error::InvalidMerge(format!("batch {batch_idx} `labels` missing `value`"))
+            })?
+            .as_binary_view_opt()
+            .ok_or_else(|| col_type_err("labels.value", "BinaryView"))?;
         let hot_cols = if hot_labels.is_empty() {
             Vec::new()
         } else {
@@ -239,6 +261,8 @@ impl<'a> BatchView<'a> {
             series_ids: series_ids_arr.values().as_ref(),
             min_ts: min_ts_arr.values().as_ref(),
             labels_arr: labels_col.as_ref(),
+            label_metadata,
+            label_value,
             hot_cols,
             sample_offsets,
             sample_ts,
@@ -286,6 +310,35 @@ impl<'a> BatchView<'a> {
     fn cmp_row_key(&self, row: usize, other: &Self, other_row: usize) -> Ordering {
         self.cmp_series_key(row, other, other_row)
             .then_with(|| self.min_ts[row].cmp(&other.min_ts[other_row]))
+    }
+
+    #[inline]
+    fn residual_value(&self, row: usize) -> Option<&'a [u8]> {
+        (!self.label_value.is_null(row)).then(|| self.label_value.value(row))
+    }
+
+    /// Checks whether two rows with matching `(__name__, [hot_labels], series_id)` also carry the
+    /// same residual Variant labels. Identical raw `(metadata, value)` bytes return immediately
+    /// without decoding; mismatched encodings fall back to decoding and comparing the sorted
+    /// non-empty `(key, value)` pairs.
+    #[inline]
+    fn residual_labels_equal(&self, row: usize, other: &Self, other_row: usize) -> Result<bool> {
+        let a_val = self.residual_value(row);
+        let b_val = other.residual_value(other_row);
+        match (a_val, b_val) {
+            (None, None) => Ok(true),
+            (Some(av), Some(bv))
+                if self.label_metadata.value(row) == other.label_metadata.value(other_row)
+                    && av == bv =>
+            {
+                Ok(true)
+            }
+            _ => {
+                let a = decode_residual_labels(self.label_metadata.value(row), a_val)?;
+                let b = decode_residual_labels(other.label_metadata.value(other_row), b_val)?;
+                Ok(a == b)
+            }
+        }
     }
 
     #[inline]
@@ -360,6 +413,14 @@ impl Ord for HeapCursor<'_> {
 /// are rejected with [`Error::InvalidMerge`]). Each batch must already be in canonical sort order
 /// `(__name__ ASC, [hot_labels ASC], series_id ASC, min_ts ASC)`. The merged output preserves the
 /// input schema's column order by matching fields by name.
+///
+/// Chunks are grouped by `(__name__, [hot_labels], series_id)`. When multiple chunks share a
+/// series key, their residual `ParquetVariant` labels are verified equal (fast-path raw byte
+/// equality, falling back to Variant decoding when metadata dictionaries differ). If residual
+/// labels differ (for example on an XXH3-64 hash collision or corrupted `series_id`), this returns
+/// [`Error::InvalidMerge`] rather than silently merging distinct series; unlike Go Prometheus's
+/// in-memory head (`tsdb/head.go#L1820-L1832`), which chains colliding series separately,
+/// `chunk_hot_variant_v1` defines no canonical sort tie-breaker past `series_id`.
 ///
 /// When two chunks for the same series contain identical timestamps, the sample from the later
 /// input batch (or later row within the same batch) wins, preserving exact IEEE-754 `STALE_NAN`
@@ -478,6 +539,16 @@ pub fn merge_overlapping_batches(
         // overwrites an earlier input on equal timestamps during stable deduplication.
         if matching_chunks.len() > 1 {
             matching_chunks.sort_unstable();
+            let (first_b, first_r) = matching_chunks[0];
+            for &(b_idx, r_idx) in &matching_chunks[1..] {
+                if !views[first_b].residual_labels_equal(first_r, &views[b_idx], r_idx)? {
+                    return Err(Error::InvalidMerge(format!(
+                        "series_id collision for `{}` (series_id={}): residual labels differ",
+                        views[first_b].name(first_r),
+                        views[first_b].series_ids[first_r]
+                    )));
+                }
+            }
         }
 
         series_samples.clear();
@@ -690,6 +761,37 @@ async fn load_and_merge_files<P: AsRef<Path>>(
     }
 
     merge_overlapping_batches(&all_batches, max_samples_per_chunk)
+}
+
+/// Decodes a row's residual Variant `labels.value` object into sorted non-empty `(key, value)`
+/// pairs, excluding empty keys and `__name__`.
+fn decode_residual_labels<'a>(
+    metadata: &'a [u8],
+    value: Option<&'a [u8]>,
+) -> Result<Vec<(&'a str, String)>> {
+    let Some(bytes) = value else {
+        return Ok(Vec::new());
+    };
+    let variant = Variant::try_new(metadata, bytes)
+        .map_err(|err| Error::InvalidMerge(format!("invalid residual Variant labels: {err}")))?;
+    let Variant::Object(obj) = variant else {
+        return Err(Error::InvalidMerge(
+            "residual `labels.value` must be a Variant object".to_owned(),
+        ));
+    };
+    let mut pairs = Vec::new();
+    for (k, v) in obj.iter() {
+        let Some(s) = v.as_string() else {
+            return Err(Error::InvalidMerge(format!(
+                "residual label `{k}` must be a Variant string"
+            )));
+        };
+        if !k.is_empty() && k != COL_NAME && !s.is_empty() {
+            pairs.push((k, s.to_owned()));
+        }
+    }
+    pairs.sort_unstable();
+    Ok(pairs)
 }
 
 /// Rejects duplicate top-level field names, unsupported extra extension columns, and non-`Null`
