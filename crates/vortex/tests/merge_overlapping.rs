@@ -15,12 +15,13 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
-use arrow_array::{Array, RecordBatch, StringViewArray, StructArray};
-use arrow_schema::Schema;
+use arrow_array::{Array, RecordBatch, StringViewArray, StructArray, UInt32Array};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use prometheus_schema::{
@@ -29,7 +30,7 @@ use prometheus_schema::{
     validate_schema,
 };
 use prometheus_vortex::{
-    CompressionPreset, Error, default_session, merge_overlapping_batches,
+    ByteBuffer, CompressionPreset, Error, default_session, merge_overlapping_batches,
     merge_overlapping_buffers, merge_overlapping_files, merge_overlapping_files_to_bytes,
     open_vortex_buffer, open_vortex_file, read_all_batches, write_vortex_bytes, write_vortex_file,
 };
@@ -414,15 +415,33 @@ async fn merge_overlapping_buffers_and_files_round_trip_both_presets() {
             file_paths.push(path);
         }
 
+        let expected = build_batch(
+            &cfg,
+            &[
+                (
+                    "node_cpu_seconds_total",
+                    &[("job", "node"), ("instance", "n1"), ("mode", "idle")],
+                    &[(10_000, 100.0), (20_000, 111.0), (30_000, 120.0)],
+                ),
+                (
+                    "node_cpu_seconds_total",
+                    &[("job", "node"), ("instance", "n2"), ("mode", "user")],
+                    &[(15_000, 4.5), (25_000, 9.0)],
+                ),
+                (
+                    "up",
+                    &[("job", "node"), ("instance", "n1")],
+                    &[(10_000, 1.0), (20_000, STALE_NAN)],
+                ),
+            ],
+        );
+
         let (merged_buf, buf_meta) = merge_overlapping_buffers(&session, &buffers, None, preset)
             .await
             .unwrap();
-        assert_eq!(buf_meta.size_bytes, merged_buf.len() as u64);
-        assert_eq!(buf_meta.row_count, 3);
-        assert_eq!(buf_meta.sample_count, 7);
-        assert_eq!(buf_meta.min_ts, 10_000);
-        assert_eq!(buf_meta.max_ts, 30_000);
-        assert_eq!(buf_meta.metric_names, vec!["node_cpu_seconds_total", "up"]);
+        let mut expected_buf_meta = expected.meta.clone();
+        expected_buf_meta.size_bytes = merged_buf.len() as u64;
+        assert_eq!(buf_meta, expected_buf_meta);
 
         let (bytes_from_files, bytes_meta) =
             merge_overlapping_files_to_bytes(&session, &file_paths, &schema, None, preset)
@@ -435,9 +454,18 @@ async fn merge_overlapping_buffers_and_files_round_trip_both_presets() {
             merge_overlapping_files(&session, &file_paths, &schema, &out_path, None, preset)
                 .await
                 .unwrap();
-        assert_eq!(file_meta.row_count, buf_meta.row_count);
-        assert_eq!(file_meta.sample_count, buf_meta.sample_count);
+        let disk_len = std::fs::metadata(&out_path).unwrap().len();
+        let mut expected_file_meta = expected.meta;
+        expected_file_meta.size_bytes = disk_len;
+        assert_eq!(file_meta, expected_file_meta);
         assert!(file_meta.size_bytes > 0);
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".prom-vortex.tmp."),
+                "leftover temp file: {name:?}"
+            );
+        }
 
         let f_buf = open_vortex_buffer(&session, merged_buf).unwrap();
         let f_bytes = open_vortex_buffer(&session, bytes_from_files).unwrap();
@@ -462,12 +490,377 @@ async fn merge_overlapping_buffers_and_files_round_trip_both_presets() {
             .flat_map(decode_rows)
             .collect();
 
+        assert_eq!(rows_buf, decode_rows(&expected.batch));
         assert_eq!(rows_buf, rows_bytes);
         assert_eq!(rows_buf, rows_disk);
-        assert_eq!(rows_buf.len(), 3);
-        // Overlapping t=20_000 took part 1's 111.0.
-        assert_eq!(rows_buf[0].samples[1], (20_000, 111.0f64.to_bits()));
         // STALE_NAN bit pattern preserved across Vortex round-trip.
         assert_eq!(rows_buf[2].samples[1], (20_000, STALE_NAN_BITS));
     }
+}
+
+fn assert_invalid_merge<T: std::fmt::Debug>(res: prometheus_vortex::Result<T>, needle: &str) {
+    match res {
+        Err(Error::InvalidMerge(msg)) => assert!(
+            msg.contains(needle),
+            "expected InvalidMerge containing {needle:?}, got {msg:?}"
+        ),
+        other => panic!("expected Err(Error::InvalidMerge(_)), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
+    use vortex::arrow::ArrowSessionExt;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::file::{WriteOptionsSessionExt, WriteStrategyBuilder};
+
+    let session = default_session();
+    let cfg = SchemaConfig::default();
+    let schema_ref = hot_variant_schema(&cfg);
+    let schema = (*schema_ref).clone();
+    let dir = TempDir::new("async_edges");
+
+    // Empty input slices.
+    assert_invalid_merge(
+        merge_overlapping_buffers(&session, &[], None, CompressionPreset::Compact).await,
+        "at least one buffer",
+    );
+    let empty_paths: [&std::path::Path; 0] = [];
+    assert_invalid_merge(
+        merge_overlapping_files_to_bytes(
+            &session,
+            &empty_paths,
+            &schema,
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        "at least one input file",
+    );
+    assert_invalid_merge(
+        merge_overlapping_files(
+            &session,
+            &empty_paths,
+            &schema,
+            dir.path().join("unused.vortex"),
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        "at least one input file",
+    );
+
+    // Pre-decode validation: `Some(0)` fails before opening corrupt buffers or missing files.
+    let corrupt = ByteBuffer::copy_from(b"not a vortex file");
+    assert_invalid_merge(
+        merge_overlapping_buffers(
+            &session,
+            &[(corrupt.clone(), Arc::clone(&schema_ref))],
+            Some(0),
+            CompressionPreset::Compact,
+        )
+        .await,
+        "max_samples_per_chunk",
+    );
+    let missing_path = dir.path().join("missing.vortex");
+    assert_invalid_merge(
+        merge_overlapping_files_to_bytes(
+            &session,
+            std::slice::from_ref(&missing_path),
+            &schema,
+            Some(0),
+            CompressionPreset::Compact,
+        )
+        .await,
+        "max_samples_per_chunk",
+    );
+
+    // Mismatched schemas across buffers fail with `Error::InvalidMerge` before decoding.
+    let other_schema = hot_variant_schema(&SchemaConfig::new(["job"]).unwrap());
+    assert_invalid_merge(
+        merge_overlapping_buffers(
+            &session,
+            &[
+                (corrupt.clone(), Arc::clone(&schema_ref)),
+                (corrupt.clone(), other_schema),
+            ],
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        "buffer 1 hot labels",
+    );
+
+    // Unsupported extra column rejected before decoding in both buffer and file wrappers.
+    let mut ext_fields: Vec<Arc<Field>> = schema_ref.fields().iter().cloned().collect();
+    ext_fields.push(Arc::new(Field::new("tenant_id", DataType::Utf8View, false)));
+    let ext_schema = Arc::new(Schema::new_with_metadata(
+        Fields::from(ext_fields),
+        schema_ref.metadata().clone(),
+    ));
+    assert_invalid_merge(
+        merge_overlapping_buffers(
+            &session,
+            &[(corrupt.clone(), Arc::clone(&ext_schema))],
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        "tenant_id",
+    );
+    assert_invalid_merge(
+        merge_overlapping_files_to_bytes(
+            &session,
+            std::slice::from_ref(&missing_path),
+            ext_schema.as_ref(),
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        "tenant_id",
+    );
+
+    // Invalid schema, corrupt buffer, and missing file errors.
+    let bad_schema = Schema::new(vec![Field::new("only", DataType::UInt64, false)]);
+    assert!(matches!(
+        merge_overlapping_files_to_bytes(
+            &session,
+            std::slice::from_ref(&missing_path),
+            &bad_schema,
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        Err(Error::Schema(_))
+    ));
+    assert!(matches!(
+        merge_overlapping_buffers(
+            &session,
+            &[(corrupt, Arc::clone(&schema_ref))],
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        Err(Error::Vortex(_))
+    ));
+    assert!(matches!(
+        merge_overlapping_files_to_bytes(
+            &session,
+            std::slice::from_ref(&missing_path),
+            &schema,
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        Err(Error::Vortex(_))
+    ));
+
+    // All-empty and mixed empty/non-empty `.vortex` buffers and files, plus `Some(cap)`.
+    let empty_built = ChunkBatchBuilder::new(cfg.clone()).finish().unwrap();
+    let (empty_buf, _) = write_vortex_bytes(&session, &empty_built, CompressionPreset::Compact)
+        .await
+        .unwrap();
+    let empty_file = dir.path().join("empty.vortex");
+    write_vortex_file(
+        &session,
+        &empty_file,
+        &empty_built,
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+
+    let (merged_empty_buf, merged_empty_meta) = merge_overlapping_buffers(
+        &session,
+        &[
+            (empty_buf.clone(), Arc::clone(&schema_ref)),
+            (empty_buf.clone(), Arc::clone(&schema_ref)),
+        ],
+        None,
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+    assert_eq!(merged_empty_meta.row_count, 0);
+    assert_eq!(merged_empty_meta.size_bytes, merged_empty_buf.len() as u64);
+
+    let non_empty = build_batch(
+        &cfg,
+        &[(
+            "up",
+            &[("job", "api")],
+            &[(1_000, 1.0), (2_000, 2.0), (3_000, 3.0)],
+        )],
+    );
+    let (non_empty_buf, _) = write_vortex_bytes(&session, &non_empty, CompressionPreset::Compact)
+        .await
+        .unwrap();
+    let non_empty_file = dir.path().join("non_empty.vortex");
+    write_vortex_file(
+        &session,
+        &non_empty_file,
+        &non_empty,
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+
+    let (mixed_buf, mixed_meta) = merge_overlapping_buffers(
+        &session,
+        &[
+            (empty_buf.clone(), Arc::clone(&schema_ref)),
+            (non_empty_buf, Arc::clone(&schema_ref)),
+            (empty_buf, Arc::clone(&schema_ref)),
+        ],
+        Some(2),
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mixed_meta.row_count, 2);
+    assert_eq!(mixed_meta.sample_count, 3);
+    assert_eq!(mixed_meta.size_bytes, mixed_buf.len() as u64);
+
+    let (_, mixed_file_meta) = merge_overlapping_files_to_bytes(
+        &session,
+        &[&empty_file, &non_empty_file, &empty_file],
+        &schema,
+        Some(2),
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mixed_file_meta, mixed_meta);
+
+    // Non-alphabetical `hot_labels` round-trip (exercises Vortex sorted typed_value export).
+    let unsorted_hot_cfg = SchemaConfig::new(["pod", "job"]).unwrap();
+    let u0 = build_batch(
+        &unsorted_hot_cfg,
+        &[("up", &[("pod", "p-b"), ("job", "j-a")], &[(1_000, 1.0)])],
+    );
+    let u1 = build_batch(
+        &unsorted_hot_cfg,
+        &[("up", &[("pod", "p-a"), ("job", "j-z")], &[(1_000, 2.0)])],
+    );
+    let (ub0, _) = write_vortex_bytes(&session, &u0, CompressionPreset::Compact)
+        .await
+        .unwrap();
+    let (ub1, _) = write_vortex_bytes(&session, &u1, CompressionPreset::Compact)
+        .await
+        .unwrap();
+    let u_schema = u0.batch.schema();
+    let (u_merged, _) = merge_overlapping_buffers(
+        &session,
+        &[(ub0, Arc::clone(&u_schema)), (ub1, Arc::clone(&u_schema))],
+        None,
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+    let u_file = open_vortex_buffer(&session, u_merged).unwrap();
+    let u_rows: Vec<_> = read_all_batches(&u_file, u_schema.as_ref())
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(decode_rows)
+        .collect();
+    assert_eq!(u_rows.len(), 2);
+    assert_eq!(u_rows[0].labels.get("pod").map(String::as_str), Some("p-a"));
+    assert_eq!(u_rows[1].labels.get("pod").map(String::as_str), Some("p-b"));
+
+    // Multi-batch Vortex buffer/file (16,384 rows split across two 8,192-row blocks).
+    const TOTAL_ROWS: usize = 16_384;
+    let seed = build_batch(
+        &cfg,
+        &[
+            ("metric_a", &[("job", "x")], &[(1_000, 1.0)]),
+            ("metric_a", &[("job", "x")], &[(2_000, 2.0)]),
+            ("metric_b", &[("job", "x")], &[(1_000, 3.0)]),
+        ],
+    );
+    let write_multi = |indices: UInt32Array| {
+        let session = session.clone();
+        let seed_batch = seed.batch.clone();
+        let schema_ref = Arc::clone(&schema_ref);
+        async move {
+            let big = arrow_select::take::take_record_batch(&seed_batch, &indices).unwrap();
+            let vx = session
+                .arrow()
+                .from_arrow_record_batch(big, schema_ref.as_ref())
+                .unwrap();
+            let strat = WriteStrategyBuilder::from_session(&session)
+                .with_row_block_size(8_192)
+                .with_data_block_target_bytes(None)
+                .build();
+            let mut buf = ByteBufferMut::empty();
+            session
+                .write_options()
+                .with_strategy(strat)
+                .write(&mut buf, vx.to_array_stream())
+                .await
+                .unwrap();
+            let frozen = buf.freeze();
+            let file = open_vortex_buffer(&session, frozen.clone()).unwrap();
+            assert!(
+                read_all_batches(&file, schema_ref.as_ref())
+                    .await
+                    .unwrap()
+                    .len()
+                    > 1
+            );
+            frozen
+        }
+    };
+
+    // Sorted multi-batch: first half metric_a(t=1000), boundary crosses into metric_a(t=2000),
+    // then metric_b(t=1000).
+    let sorted_idx = UInt32Array::from_iter_values((0..TOTAL_ROWS).map(|i| {
+        if i < 8_192 {
+            0
+        } else if i == 8_192 {
+            1
+        } else {
+            2
+        }
+    }));
+    let sorted_multi = write_multi(sorted_idx).await;
+    let (sorted_out, sorted_meta) = merge_overlapping_buffers(
+        &session,
+        &[(sorted_multi, Arc::clone(&schema_ref))],
+        None,
+        CompressionPreset::Default,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sorted_meta.row_count, 2);
+    assert_eq!(sorted_meta.sample_count, 3);
+    assert_eq!(sorted_meta.size_bytes, sorted_out.len() as u64);
+
+    // Unsorted strictly across the 8,192-row block boundary (each chunk is internally sorted).
+    let unsorted_idx =
+        UInt32Array::from_iter_values((0..TOTAL_ROWS).map(|i| if i < 8_192 { 2 } else { 0 }));
+    let unsorted_multi = write_multi(unsorted_idx).await;
+    assert_invalid_merge(
+        merge_overlapping_buffers(
+            &session,
+            &[(unsorted_multi.clone(), Arc::clone(&schema_ref))],
+            None,
+            CompressionPreset::Default,
+        )
+        .await,
+        "buffer 0 is not in canonical sort order across chunk boundary",
+    );
+    let unsorted_path = dir.path().join("unsorted_multi.vortex");
+    std::fs::write(&unsorted_path, unsorted_multi.as_slice()).unwrap();
+    assert_invalid_merge(
+        merge_overlapping_files_to_bytes(
+            &session,
+            std::slice::from_ref(&unsorted_path),
+            &schema,
+            None,
+            CompressionPreset::Default,
+        )
+        .await,
+        "file 0 is not in canonical sort order across chunk boundary",
+    );
 }
