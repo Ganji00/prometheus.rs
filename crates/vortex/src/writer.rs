@@ -13,6 +13,8 @@
 
 //! Local `.vortex` writer and zero-unification disjoint merge helpers.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -195,7 +197,11 @@ async fn create_temp_sibling(path: &Path) -> std::io::Result<(std::fs::File, Tem
         let pid = std::process::id();
         for _ in 0..MAX_ATTEMPTS {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = target.with_file_name(format!(".prom-vortex.tmp.{pid}.{seq}"));
+            // Mix in per-attempt OS randomness so restarts with the same PID (such as PID 1 in
+            // containers) do not collide with leftover temp files from earlier runs.
+            let nonce = RandomState::new().hash_one((pid, seq));
+            let tmp_path =
+                target.with_file_name(format!(".prom-vortex.tmp.{pid}.{nonce:016x}.{seq}"));
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -264,4 +270,55 @@ pub async fn merge_disjoint(
     let num_rows = merged.num_rows();
     let out = write_batch_bytes(session, &merged, preset).await?;
     Ok((out, num_rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_temp_sibling_uses_random_nonce_and_avoids_pid_seq_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "prometheus_vortex_nonce_test_{}_{}",
+            std::process::id(),
+            RandomState::new().hash_one(0u64)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        // Pre-create 64 deterministic `.prom-vortex.tmp.{pid}.{seq}` leftovers around the current
+        // counter value; without a random nonce this exhausted MAX_ATTEMPTS with AlreadyExists.
+        let pid = std::process::id();
+        let base_seq = TMP_SEQ.load(Ordering::Relaxed);
+        for offset in 0..64u64 {
+            let stale = dir.join(format!(".prom-vortex.tmp.{pid}.{}", base_seq + offset));
+            std::fs::File::create(&stale).unwrap();
+        }
+
+        let target = dir.join("part.vortex");
+        let (_f1, g1) = create_temp_sibling(&target).await.unwrap();
+        let (_f2, g2) = create_temp_sibling(&target).await.unwrap();
+
+        let parse_nonce = |p: &Path| -> String {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            let suffix = name
+                .strip_prefix(&format!(".prom-vortex.tmp.{pid}."))
+                .expect("expected pid prefix");
+            let (nonce, seq) = suffix.split_once('.').expect("expected nonce.seq suffix");
+            assert_eq!(nonce.len(), 16, "expected 16-hex-digit nonce, got {nonce}");
+            assert!(u64::from_str_radix(nonce, 16).is_ok());
+            assert!(seq.parse::<u64>().is_ok());
+            nonce.to_owned()
+        };
+
+        let n1 = parse_nonce(g1.path());
+        let n2 = parse_nonce(g2.path());
+        assert_ne!(n1, n2);
+    }
 }
