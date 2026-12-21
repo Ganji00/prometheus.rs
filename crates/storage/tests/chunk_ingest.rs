@@ -19,7 +19,10 @@ use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, TimestampMillisecondType};
-use arrow_array::{ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray, StructArray};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, Float64Array, ListArray, RecordBatch, StringArray, StructArray,
+};
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use prometheus_schema::{
     COL_LABELS, COL_SAMPLES, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample, SchemaConfig,
@@ -225,6 +228,88 @@ fn append_chunk_batch_handles_unshredded_empty_and_rejects_invalid_schema() {
         hot_app.append_chunk_batch(&bad_batch),
         Err(Error::Schema(_))
     ));
+}
+
+#[test]
+fn append_chunk_batch_handles_sliced_batches_and_empty_sample_rows() {
+    let cfg = SchemaConfig::default();
+    let mut b = ChunkBatchBuilder::new(cfg.clone());
+    b.push_series(
+        "m",
+        [("job", "a")],
+        [Sample::new(1, 1.0), Sample::new(2, 2.0)],
+    )
+    .unwrap();
+    b.push_series("m", [("job", "b")], [Sample::new(3, 3.0)])
+        .unwrap();
+    b.push_series("m", [("job", "c")], [Sample::new(4, 4.0)])
+        .unwrap();
+    let batch = b.finish().unwrap().batch;
+
+    // Sliced batch starts at a non-zero offset inside the flat sample arrays.
+    let table = MemTable::new(cfg.clone(), default_limits());
+    let mut app = table.appender();
+    assert_eq!(app.append_chunk_batch(&batch.slice(1, 1)).unwrap(), 1);
+    app.commit();
+    assert!(table.rotate());
+    let built = table.next_flush().unwrap().build().unwrap();
+    assert_eq!(built.batch.num_rows(), 1);
+    let inner = built
+        .batch
+        .column_by_name(COL_SAMPLES)
+        .unwrap()
+        .as_list::<i32>()
+        .values()
+        .as_struct();
+    assert_eq!(
+        inner
+            .column(0)
+            .as_primitive::<TimestampMillisecondType>()
+            .values()
+            .as_ref(),
+        &[3]
+    );
+
+    // Replace the `samples` list with an empty middle row (`[0, 2, 2, 4]`) to verify skipping it
+    // preserves the remaining rows and sample slices.
+    let samples_idx = batch.schema().index_of(COL_SAMPLES).unwrap();
+    let orig_list = batch.column(samples_idx).as_list::<i32>();
+    let DataType::List(item_field) = orig_list.data_type().clone() else {
+        unreachable!();
+    };
+    let with_empty_row = ListArray::try_new(
+        item_field,
+        OffsetBuffer::new(vec![0i32, 2, 2, 4].into()),
+        Arc::clone(orig_list.values()),
+        None,
+    )
+    .unwrap();
+    let mut cols = batch.columns().to_vec();
+    cols[samples_idx] = Arc::new(with_empty_row);
+    let gapped = RecordBatch::try_new(batch.schema(), cols).unwrap();
+
+    let table2 = MemTable::new(cfg, default_limits());
+    let mut app2 = table2.appender();
+    assert_eq!(app2.append_chunk_batch(&gapped).unwrap(), 4);
+    app2.commit();
+    assert!(table2.rotate());
+    let built2 = table2.next_flush().unwrap().build().unwrap();
+    assert_eq!(built2.batch.num_rows(), 2);
+    let inner2 = built2
+        .batch
+        .column_by_name(COL_SAMPLES)
+        .unwrap()
+        .as_list::<i32>()
+        .values()
+        .as_struct();
+    assert_eq!(
+        inner2
+            .column(0)
+            .as_primitive::<TimestampMillisecondType>()
+            .values()
+            .as_ref(),
+        &[1, 2, 3, 4]
+    );
 }
 
 #[test]

@@ -565,28 +565,23 @@ impl Appender<'_> {
                 .register(name, labels.iter().copied())
                 .map(|series| series.index)
         })?;
-        if resolved.total_samples == 0 {
+        let (Some(first), Some(last)) = (resolved.chunks.first(), resolved.chunks.last()) else {
             return Ok(0);
-        }
-        // Allocate every required segment up front so staging is all-or-nothing.
-        let mut segments = self.allocate(resolved.total_samples)?.into_iter();
-        for chunk in &resolved.chunks {
-            let mut timestamps = &resolved.timestamps[chunk.start..chunk.end];
-            let mut values = &resolved.values[chunk.start..chunk.end];
-            while !values.is_empty() {
-                if self.staged.last().is_none_or(|last| last.room() == 0) {
-                    self.staged.extend(segments.next());
-                }
-                let Some(last) = self.staged.last_mut() else {
-                    unreachable!("allocated enough segments");
-                };
-                let fits = last.room().min(values.len());
-                let (now_ts, later_ts) = timestamps.split_at(fits);
-                let (now_vals, later_vals) = values.split_at(fits);
-                last.extend(std::iter::repeat_n(chunk.slot, fits), now_ts, now_vals);
-                (timestamps, values) = (later_ts, later_vals);
-            }
-        }
+        };
+        // Arrow `ListArray` offsets are contiguous across consecutive rows and empty rows leave no
+        // gap, so all non-empty chunks cover one slice (including when `batch` is sliced).
+        let range = first.start..last.end;
+        debug_assert_eq!(range.len(), resolved.total_samples);
+        let segments = self.allocate(resolved.total_samples)?;
+        self.stage(
+            segments,
+            resolved
+                .chunks
+                .iter()
+                .flat_map(|c| std::iter::repeat_n(c.slot, c.end - c.start)),
+            &resolved.timestamps[range.clone()],
+            &resolved.values[range],
+        );
         Ok(resolved.total_samples)
     }
 
