@@ -57,29 +57,62 @@ struct BatchView<'a> {
 }
 
 impl<'a> BatchView<'a> {
-    fn try_new(batch: &'a RecordBatch, hot_labels: &[String], batch_idx: usize) -> Result<Self> {
+    fn try_new(
+        batch: &'a RecordBatch,
+        target_schema: &Schema,
+        hot_labels: &[String],
+        batch_idx: usize,
+    ) -> Result<Self> {
+        // `RecordBatch::try_new` uses `equals_datatype`, which ignores nested struct/list field
+        // names and metadata. Require exact `DataType` equality so renamed nested fields cannot
+        // bypass checks or trigger mismatched downcasts.
+        if batch.num_columns() != target_schema.fields().len() {
+            return Err(Error::InvalidMerge(format!(
+                "batch {batch_idx} has {} columns, expected {}",
+                batch.num_columns(),
+                target_schema.fields().len()
+            )));
+        }
+        for (i, field) in target_schema.fields().iter().enumerate() {
+            let actual = batch.column(i).data_type();
+            if actual != field.data_type() {
+                return Err(Error::InvalidMerge(format!(
+                    "batch {batch_idx} column `{}` data type {actual:?} does not match schema {:?}",
+                    field.name(),
+                    field.data_type()
+                )));
+            }
+        }
+
+        let col_type_err = |col: &str, expected: &str| {
+            Error::InvalidMerge(format!("batch {batch_idx} `{col}` must be {expected}"))
+        };
         let names = batch
             .column_by_name(COL_NAME)
             .ok_or_else(|| Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_NAME}`")))?
-            .as_string_view();
+            .as_string_view_opt()
+            .ok_or_else(|| col_type_err(COL_NAME, "Utf8View"))?;
         let series_ids_arr = batch
             .column_by_name(COL_SERIES_ID)
             .ok_or_else(|| {
                 Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_SERIES_ID}`"))
             })?
-            .as_primitive::<UInt64Type>();
+            .as_primitive_opt::<UInt64Type>()
+            .ok_or_else(|| col_type_err(COL_SERIES_ID, "UInt64"))?;
         let min_ts_arr = batch
             .column_by_name(COL_MIN_TS)
             .ok_or_else(|| {
                 Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_MIN_TS}`"))
             })?
-            .as_primitive::<TimestampMillisecondType>();
+            .as_primitive_opt::<TimestampMillisecondType>()
+            .ok_or_else(|| col_type_err(COL_MIN_TS, "Timestamp(ms)"))?;
         let max_ts_arr = batch
             .column_by_name(COL_MAX_TS)
             .ok_or_else(|| {
                 Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_MAX_TS}`"))
             })?
-            .as_primitive::<TimestampMillisecondType>();
+            .as_primitive_opt::<TimestampMillisecondType>()
+            .ok_or_else(|| col_type_err(COL_MAX_TS, "Timestamp(ms)"))?;
         let labels_col = batch.column_by_name(COL_LABELS).ok_or_else(|| {
             Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_LABELS}`"))
         })?;
@@ -88,7 +121,8 @@ impl<'a> BatchView<'a> {
             .ok_or_else(|| {
                 Error::InvalidMerge(format!("batch {batch_idx} missing `{COL_SAMPLES}`"))
             })?
-            .as_list::<i32>();
+            .as_list_opt::<i32>()
+            .ok_or_else(|| col_type_err(COL_SAMPLES, "List<i32>"))?;
 
         if names.null_count() > 0
             || series_ids_arr.null_count() > 0
@@ -102,7 +136,9 @@ impl<'a> BatchView<'a> {
             )));
         }
 
-        let labels_struct = labels_col.as_struct();
+        let labels_struct = labels_col
+            .as_struct_opt()
+            .ok_or_else(|| col_type_err(COL_LABELS, "Struct"))?;
         let (typed_struct, hot_cols) = if hot_labels.is_empty() {
             (None, Vec::new())
         } else {
@@ -113,7 +149,8 @@ impl<'a> BatchView<'a> {
                         "batch {batch_idx} `labels` missing shredded `typed_value` struct"
                     ))
                 })?
-                .as_struct();
+                .as_struct_opt()
+                .ok_or_else(|| col_type_err("labels.typed_value", "Struct"))?;
             let mut cols = Vec::with_capacity(hot_labels.len());
             for key in hot_labels {
                 let hot_struct = typed
@@ -123,7 +160,12 @@ impl<'a> BatchView<'a> {
                             "batch {batch_idx} `labels.typed_value` missing hot label `{key}`"
                         ))
                     })?
-                    .as_struct();
+                    .as_struct_opt()
+                    .ok_or_else(|| {
+                        Error::InvalidMerge(format!(
+                            "batch {batch_idx} hot label `{key}` must be a Struct"
+                        ))
+                    })?;
                 // Fail closed if a shredded hot label carries a non-string Variant fallback value
                 // instead of `typed_value: Utf8View`, since canonical sort order compares strings.
                 if let Some(fallback) = hot_struct.column_by_name("value")
@@ -140,31 +182,44 @@ impl<'a> BatchView<'a> {
                             "batch {batch_idx} hot label `{key}` missing `typed_value`"
                         ))
                     })?
-                    .as_string_view();
+                    .as_string_view_opt()
+                    .ok_or_else(|| {
+                        Error::InvalidMerge(format!(
+                            "batch {batch_idx} hot label `{key}` `typed_value` must be Utf8View"
+                        ))
+                    })?;
                 cols.push((hot_struct, sv));
             }
             (Some(typed), cols)
         };
 
-        let sample_struct = samples_list.values().as_struct();
-        if sample_struct.null_count() > 0
-            || sample_struct.column(0).null_count() > 0
-            || sample_struct.column(1).null_count() > 0
-        {
+        let sample_struct = samples_list
+            .values()
+            .as_struct_opt()
+            .ok_or_else(|| col_type_err("samples.item", "Struct"))?;
+        let ts_col = sample_struct
+            .column_by_name("timestamp")
+            .ok_or_else(|| {
+                Error::InvalidMerge(format!(
+                    "batch {batch_idx} sample struct missing `timestamp`"
+                ))
+            })?
+            .as_primitive_opt::<TimestampMillisecondType>()
+            .ok_or_else(|| col_type_err("samples.item.timestamp", "Timestamp(ms)"))?;
+        let val_col = sample_struct
+            .column_by_name("value")
+            .ok_or_else(|| {
+                Error::InvalidMerge(format!("batch {batch_idx} sample struct missing `value`"))
+            })?
+            .as_primitive_opt::<Float64Type>()
+            .ok_or_else(|| col_type_err("samples.item.value", "Float64"))?;
+        if sample_struct.null_count() > 0 || ts_col.null_count() > 0 || val_col.null_count() > 0 {
             return Err(Error::InvalidMerge(format!(
                 "batch {batch_idx} contains null sample structs or fields"
             )));
         }
-        let sample_ts = sample_struct
-            .column(0)
-            .as_primitive::<TimestampMillisecondType>()
-            .values()
-            .as_ref();
-        let sample_vals = sample_struct
-            .column(1)
-            .as_primitive::<Float64Type>()
-            .values()
-            .as_ref();
+        let sample_ts = ts_col.values().as_ref();
+        let sample_vals = val_col.values().as_ref();
         let sample_offsets = samples_list.value_offsets();
 
         let view = Self {
@@ -337,7 +392,12 @@ pub fn merge_overlapping_batches(
         if batch.num_rows() == 0 {
             continue;
         }
-        views.push(BatchView::try_new(batch, &hot_labels, idx)?);
+        views.push(BatchView::try_new(
+            batch,
+            target_schema.as_ref(),
+            &hot_labels,
+            idx,
+        )?);
     }
 
     if views.is_empty() {
