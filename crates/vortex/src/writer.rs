@@ -108,6 +108,12 @@ pub async fn write_vortex_bytes(
 struct TempFileGuard(Option<PathBuf>);
 
 impl TempFileGuard {
+    fn path(&self) -> &Path {
+        self.0
+            .as_deref()
+            .expect("temp file path accessed after guard was disarmed")
+    }
+
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -159,14 +165,16 @@ pub async fn write_vortex_file(
         tokio::fs::File::open(dir).await?
     };
 
-    let (mut file, tmp_path) = create_temp_sibling(path).await?;
-    let mut guard = TempFileGuard(Some(tmp_path.clone()));
+    let (std_file, mut guard) = create_temp_sibling(path).await?;
+    // Declare `file` after `guard` so local-variable drop order closes the handle before `guard`
+    // unlinks the temp path on error or cancellation.
+    let mut file = tokio::fs::File::from_std(std_file);
 
     let summary = opts.write(&mut file, arr.to_array_stream()).await?;
     file.sync_all().await?;
     drop(file);
 
-    tokio::fs::rename(&tmp_path, path).await?;
+    tokio::fs::rename(guard.path(), path).await?;
     guard.disarm();
 
     #[cfg(unix)]
@@ -177,27 +185,34 @@ pub async fn write_vortex_file(
     Ok(meta)
 }
 
-async fn create_temp_sibling(path: &Path) -> std::io::Result<(tokio::fs::File, PathBuf)> {
-    const MAX_ATTEMPTS: usize = 64;
-    let pid = std::process::id();
-    for _ in 0..MAX_ATTEMPTS {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = path.with_file_name(format!(".prom-vortex.tmp.{pid}.{seq}"));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .await
-        {
-            Ok(file) => return Ok((file, tmp_path)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+async fn create_temp_sibling(path: &Path) -> std::io::Result<(std::fs::File, TempFileGuard)> {
+    let target = path.to_path_buf();
+    // Create the temp file and its cleanup guard inside one blocking task so cancelling the caller
+    // while open is pending still drops the returned `(File, TempFileGuard)` tuple, closing the
+    // handle first and then unlinking the path.
+    tokio::task::spawn_blocking(move || {
+        const MAX_ATTEMPTS: usize = 64;
+        let pid = std::process::id();
+        for _ in 0..MAX_ATTEMPTS {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = target.with_file_name(format!(".prom-vortex.tmp.{pid}.{seq}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => return Ok((file, TempFileGuard(Some(tmp_path)))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
         }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to create unique temporary sibling file",
-    ))
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary sibling file",
+        ))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Concatenates multiple `.vortex` buffers sharing the exact same fixed `hot_variant` Arrow schema

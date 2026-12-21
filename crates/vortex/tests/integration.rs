@@ -636,6 +636,54 @@ async fn write_vortex_file_unreadable_dir_preserves_existing_file() {
     assert_eq!(chunks[0].samples, vec![Sample::new(1_000, 1.0)]);
 }
 
+#[test]
+fn write_vortex_file_cancellation_does_not_leak_temp_files() {
+    let session = default_session();
+    let dir = TempTestDir::new();
+
+    let mut b = ChunkBatchBuilder::new(SchemaConfig::default());
+    b.push_series("up", [("job", "api")], [Sample::new(1_000, 1.0)])
+        .unwrap();
+    let built = b.finish().unwrap();
+
+    // Cancel after 1..=8 polls across several iterations so cancellation hits every await point,
+    // including while `create_temp_sibling`'s blocking open is still in flight.
+    for max_polls in 1..=8 {
+        for iter in 0..4 {
+            let target = dir.child(&format!("cancel_{max_polls}_{iter}.vortex"));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut fut = Box::pin(write_vortex_file(
+                    &session,
+                    &target,
+                    &built,
+                    CompressionPreset::Compact,
+                ));
+                let mut polls = 0usize;
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    match fut.as_mut().poll(cx) {
+                        std::task::Poll::Ready(_) => std::task::Poll::Ready(()),
+                        std::task::Poll::Pending if polls >= max_polls => {
+                            std::task::Poll::Ready(())
+                        }
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await;
+                drop(fut);
+            });
+            // Dropping the runtime waits for in-flight `spawn_blocking` tasks to finish and drop
+            // their `(File, TempFileGuard)` results.
+            drop(rt);
+            assert_no_temp_files(dir.path());
+        }
+    }
+}
+
 #[tokio::test]
 async fn schema_validation_and_reader_error_paths() {
     let session = default_session();

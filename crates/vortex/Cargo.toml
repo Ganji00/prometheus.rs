@@ -17,7 +17,7 @@ arrow-select = { workspace = true }
 futures-util = { workspace = true }
 prometheus-schema = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "rt"] }
 vortex = { workspace = true }
 
 [dev-dependencies]
