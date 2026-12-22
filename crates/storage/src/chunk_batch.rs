@@ -37,6 +37,17 @@ pub(crate) struct ResolvedChunkBatch<'a> {
     pub(crate) values: &'a [f64],
 }
 
+/// Returns `true` if `array` has any nulls within `start..start + len`.
+///
+/// Sliced `ListArray`s keep their full child arrays, so checking the full child `null_count()`
+/// would reject valid slices whose unsliced rows contain nulls.
+fn has_nulls_in_range(array: &dyn Array, start: usize, len: usize) -> bool {
+    array.null_count() > 0
+        && array
+            .nulls()
+            .is_some_and(|nulls| nulls.slice(start, len).null_count() > 0)
+}
+
 /// Extracts a string slice borrowing directly from the underlying `Variant` value buffer, avoiding
 /// the `&self` lifetime tie on [`Variant::as_string`].
 fn string_value<'v>(value: Variant<'_, 'v>) -> Option<&'v str> {
@@ -76,14 +87,6 @@ pub(crate) fn resolve_chunk_batch<'a>(
     }
 
     let sample_struct = samples_list.values().as_struct();
-    if sample_struct.null_count() > 0
-        || sample_struct.column(0).null_count() > 0
-        || sample_struct.column(1).null_count() > 0
-    {
-        return Err(Error::InvalidBatch(
-            "`samples` struct and its fields must not contain nulls".to_owned(),
-        ));
-    }
     let timestamps = sample_struct
         .column(0)
         .as_primitive::<TimestampMillisecondType>()
@@ -99,9 +102,31 @@ pub(crate) fn resolve_chunk_batch<'a>(
         return Ok(ResolvedChunkBatch {
             chunks: Vec::new(),
             total_samples: 0,
-            timestamps,
-            values,
+            timestamps: &[],
+            values: &[],
         });
+    }
+
+    let offsets = samples_list.value_offsets();
+    for row in 0..rows {
+        let start_i32 = offsets[row];
+        let end_i32 = offsets[row + 1];
+        if start_i32 < 0 || end_i32 < start_i32 || (end_i32 as usize) > timestamps.len() {
+            return Err(Error::InvalidBatch(format!(
+                "invalid `samples` offsets [{start_i32}..{end_i32}] at row {row}"
+            )));
+        }
+    }
+    let slice_start = offsets[0] as usize;
+    let slice_len = offsets[rows] as usize - slice_start;
+    if slice_len > 0
+        && (has_nulls_in_range(sample_struct, slice_start, slice_len)
+            || has_nulls_in_range(sample_struct.column(0).as_ref(), slice_start, slice_len)
+            || has_nulls_in_range(sample_struct.column(1).as_ref(), slice_start, slice_len))
+    {
+        return Err(Error::InvalidBatch(
+            "`samples` struct and its fields must not contain nulls".to_owned(),
+        ));
     }
 
     let labels_struct = labels_col.as_struct();
@@ -159,7 +184,6 @@ pub(crate) fn resolve_chunk_batch<'a>(
         None => Vec::new(),
     };
 
-    let offsets = samples_list.value_offsets();
     let mut chunks = Vec::with_capacity(rows);
     let mut total_samples = 0usize;
     // Reusable scratch buffer; hot, fallback, and residual strings all borrow from `hot_labels` or
@@ -167,15 +191,8 @@ pub(crate) fn resolve_chunk_batch<'a>(
     let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(hot_labels.len());
 
     for row in 0..rows {
-        let start_i32 = offsets[row];
-        let end_i32 = offsets[row + 1];
-        if start_i32 < 0 || end_i32 < start_i32 || (end_i32 as usize) > timestamps.len() {
-            return Err(Error::InvalidBatch(format!(
-                "invalid `samples` offsets [{start_i32}..{end_i32}] at row {row}"
-            )));
-        }
-        let start = start_i32 as usize;
-        let end = end_i32 as usize;
+        let start = offsets[row] as usize;
+        let end = offsets[row + 1] as usize;
         if start == end {
             continue;
         }
@@ -243,4 +260,25 @@ pub(crate) fn resolve_chunk_batch<'a>(
         timestamps,
         values,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::TimestampMillisecondArray;
+
+    use super::has_nulls_in_range;
+
+    #[test]
+    fn has_nulls_in_range_checks_only_requested_slice() {
+        let arr = TimestampMillisecondArray::from(vec![None, Some(1), Some(2), None]);
+        assert!(has_nulls_in_range(&arr, 0, 1));
+        assert!(has_nulls_in_range(&arr, 0, 2));
+        assert!(!has_nulls_in_range(&arr, 1, 2));
+        assert!(!has_nulls_in_range(&arr, 1, 0));
+        assert!(has_nulls_in_range(&arr, 2, 2));
+        assert!(has_nulls_in_range(&arr, 3, 1));
+
+        let no_nulls = TimestampMillisecondArray::from(vec![1, 2, 3]);
+        assert!(!has_nulls_in_range(&no_nulls, 0, 3));
+    }
 }
