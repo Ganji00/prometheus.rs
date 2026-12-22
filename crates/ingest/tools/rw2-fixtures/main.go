@@ -12,10 +12,12 @@
 // limitations under the License.
 
 // Generates Go reference Remote Write 2.0 wire fixtures (raw protobuf, snappy,
-// and zstd) plus expected decoded rows for prometheus-ingest tests.
+// and zstd) and derives expected.json by decoding the encoded wire bytes with
+// Go Prometheus writev2 and model/labels.
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -26,6 +28,8 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
+	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
 )
@@ -159,51 +163,8 @@ func main() {
 	mustWrite("basic.snappy.bin", snappyBytes)
 	mustWrite("basic.zstd.bin", zstdBytes)
 
-	exp := expectedFixture{
-		PrometheusModule: "github.com/prometheus/prometheus@v0.317.0",
-		WrittenSamples:   6,
-		SkippedHistogram: 1,
-		SkippedExemplars: 1,
-		Rows: []expectedRow{
-			{
-				Name:      "http_requests_total",
-				Timestamp: 1700000000000,
-				ValueBits: math.Float64bits(42.5),
-				Labels:    map[string]string{"job": "api", "method": "GET", "status": "200"},
-			},
-			{
-				Name:      "http_requests_total",
-				Timestamp: 1700000015000,
-				ValueBits: math.Float64bits(50.0),
-				Labels:    map[string]string{"job": "api", "method": "GET", "status": "200"},
-			},
-			{
-				Name:      "http_requests_total",
-				Timestamp: 1700000030000,
-				ValueBits: value.StaleNaN,
-				StaleNaN:  true,
-				Labels:    map[string]string{"job": "api", "method": "GET", "status": "200"},
-			},
-			{
-				Name:      "http_requests_total",
-				Timestamp: 1700000000000,
-				ValueBits: math.Float64bits(42.5),
-				Labels:    map[string]string{"job": "api", "method": "GET", "status": "200"},
-			},
-			{
-				Name:      "http.server.duration.seconds",
-				Timestamp: 1700000005000,
-				ValueBits: math.Float64bits(-0.125),
-				Labels:    map[string]string{"env": "prod", "service.name": "checkout-π"},
-			},
-			{
-				Name:      "http.server.duration.seconds",
-				Timestamp: 1700000020000,
-				ValueBits: math.Float64bits(3.141592653589793),
-				Labels:    map[string]string{"env": "prod", "service.name": "checkout-π"},
-			},
-		},
-	}
+	verifyCompressionRoundTrip(raw, snappyBytes, zstdBytes)
+	exp := deriveExpected(raw, "github.com/prometheus/prometheus@v0.317.0", "replica")
 	jsonBytes, err := json.MarshalIndent(exp, "", "  ")
 	if err != nil {
 		panic(err)
@@ -211,4 +172,89 @@ func main() {
 	jsonBytes = append(jsonBytes, '\n')
 	mustWrite("expected.json", jsonBytes)
 	fmt.Printf("wrote fixtures to %s (raw=%dB snappy=%dB zstd=%dB)\n", *outDir, len(raw), len(snappyBytes), len(zstdBytes))
+}
+
+func verifyCompressionRoundTrip(raw, snappyBytes, zstdBytes []byte) {
+	decodedSnappy, err := snappy.Decode(nil, snappyBytes)
+	if err != nil {
+		panic(fmt.Errorf("snappy round-trip decode: %w", err))
+	}
+	if !bytes.Equal(decodedSnappy, raw) {
+		panic("snappy round-trip bytes differ from raw protobuf")
+	}
+
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		panic(fmt.Errorf("init zstd decoder: %w", err))
+	}
+	defer dec.Close()
+	decodedZstd, err := dec.DecodeAll(zstdBytes, nil)
+	if err != nil {
+		panic(fmt.Errorf("zstd round-trip decode: %w", err))
+	}
+	if !bytes.Equal(decodedZstd, raw) {
+		panic("zstd round-trip bytes differ from raw protobuf")
+	}
+}
+
+// deriveExpected unmarshals the encoded RW 2.0 wire bytes using Go Prometheus's
+// writev2 decoder and model/labels helpers so expected.json reflects Go decoding
+// rather than hand-typed values.
+func deriveExpected(raw []byte, promModule string, replicaLabels ...string) expectedFixture {
+	var decoded writev2.Request
+	if err := proto.Unmarshal(raw, &decoded); err != nil {
+		panic(fmt.Errorf("unmarshal rw2 request: %w", err))
+	}
+	if len(decoded.Symbols) > 0 && decoded.Symbols[0] != "" {
+		panic(fmt.Sprintf("symbols[0] must be empty, got %q", decoded.Symbols[0]))
+	}
+
+	sb := labels.NewScratchBuilder(8)
+	exp := expectedFixture{
+		PrometheusModule: promModule,
+	}
+
+	for i, ts := range decoded.Timeseries {
+		lbls, err := ts.ToLabels(&sb, decoded.Symbols)
+		if err != nil {
+			panic(fmt.Errorf("timeseries[%d] ToLabels: %w", i, err))
+		}
+		if _, err := ts.ToMetadata(decoded.Symbols); err != nil {
+			panic(fmt.Errorf("timeseries[%d] ToMetadata: %w", i, err))
+		}
+		for j, ex := range ts.Exemplars {
+			if _, err := ex.ToExemplar(&sb, decoded.Symbols); err != nil {
+				panic(fmt.Errorf("timeseries[%d] exemplar[%d] ToExemplar: %w", i, j, err))
+			}
+		}
+
+		// Strip configured HA replica labels with Go's labels.Builder to match the
+		// Rust integration test config (`with_replica_labels(["replica"])`).
+		stripped := labels.NewBuilder(lbls).Del(replicaLabels...).Labels()
+		name := stripped.Get(model.MetricNameLabel)
+		if name == "" {
+			panic(fmt.Errorf("timeseries[%d] missing %s label", i, model.MetricNameLabel))
+		}
+		lblMap := make(map[string]string, stripped.Len())
+		stripped.Range(func(l labels.Label) {
+			if l.Name != model.MetricNameLabel {
+				lblMap[l.Name] = l.Value
+			}
+		})
+
+		exp.SkippedHistogram += uint64(len(ts.Histograms))
+		exp.SkippedExemplars += uint64(len(ts.Exemplars))
+		for _, s := range ts.Samples {
+			exp.WrittenSamples++
+			exp.Rows = append(exp.Rows, expectedRow{
+				Name:      name,
+				Timestamp: s.Timestamp,
+				ValueBits: math.Float64bits(s.Value),
+				StaleNaN:  value.IsStaleNaN(s.Value),
+				Labels:    lblMap,
+			})
+		}
+	}
+
+	return exp
 }
