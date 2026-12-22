@@ -20,13 +20,14 @@ use std::time::Duration;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, TimestampMillisecondType};
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, Float64Array, ListArray, RecordBatch, StringArray, StructArray,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, Float64Array, ListArray, RecordBatch,
+    StringArray, StringViewArray, StructArray,
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use prometheus_schema::{
-    COL_LABELS, COL_SAMPLES, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample, SchemaConfig,
-    hot_variant_schema,
+    COL_LABELS, COL_NAME, COL_SAMPLES, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample,
+    SchemaConfig, hot_variant_schema,
 };
 use prometheus_storage::{Error, Limits, MemTable};
 
@@ -373,4 +374,122 @@ fn idle_registry_shrinks_after_churn_and_invalidates_stale_refs() {
     }
     app.commit();
     assert_eq!(table.len(), 400);
+}
+
+#[test]
+fn append_chunk_batch_rejected_for_limits_registers_no_series() {
+    let cfg = SchemaConfig::default();
+
+    // `AppenderFull`: table holds at most one segment (1024 samples); a 1025-sample batch must
+    // fail before registering any of its series.
+    let appender_limited = MemTable::new(
+        cfg.clone(),
+        Limits {
+            max_table_samples: 1024,
+            ..default_limits()
+        },
+    );
+    let make_batch = |samples_per_row: usize| {
+        let mut b = ChunkBatchBuilder::new(cfg.clone());
+        for row in 0..2 {
+            let job = format!("job-{row}");
+            let samples = (0..samples_per_row).map(|i| Sample::new(i as i64, 1.0));
+            b.push_series("up", [("job", job.as_str()), ("extra", "v")], samples)
+                .unwrap();
+        }
+        b.finish().unwrap().batch
+    };
+    let mut app = appender_limited.appender();
+    assert!(matches!(
+        app.append_chunk_batch(&make_batch(513)),
+        Err(Error::AppenderFull)
+    ));
+    assert_eq!(
+        (
+            appender_limited.series_bytes(),
+            appender_limited.sample_bytes()
+        ),
+        (0, 0)
+    );
+    assert_eq!(app.append_chunk_batch(&make_batch(512)).unwrap(), 1024);
+    app.commit();
+    assert_eq!(appender_limited.len(), 1024);
+
+    // `SamplesFull`: sample budget allows only 1 segment; after reserving it, a chunk batch with
+    // new series that needs another segment must fail without growing `series_bytes`.
+    let samples_limited = MemTable::new(
+        cfg.clone(),
+        Limits {
+            max_sample_bytes: 25_000,
+            ..default_limits()
+        },
+    );
+    let existing = samples_limited.register("existing", []).unwrap();
+    let mut app = samples_limited.appender();
+    for ts in 0..1024 {
+        app.append(existing, Sample::new(ts, 1.0)).unwrap();
+    }
+    let series_bytes_before = samples_limited.series_bytes();
+    assert!(matches!(
+        app.append_chunk_batch(&make_batch(1)),
+        Err(Error::SamplesFull)
+    ));
+    assert_eq!(samples_limited.series_bytes(), series_bytes_before);
+}
+
+#[test]
+fn append_chunk_batch_malformed_later_row_registers_no_series() {
+    let cfg = SchemaConfig::default();
+    let mut b = ChunkBatchBuilder::new(cfg.clone());
+    b.push_series(
+        "m_a",
+        [("job", "a"), ("extra", "1")],
+        [Sample::new(1_000, 1.0)],
+    )
+    .unwrap();
+    b.push_series(
+        "m_b",
+        [("job", "b"), ("extra", "2")],
+        [Sample::new(2_000, 2.0)],
+    )
+    .unwrap();
+    let good = b.finish().unwrap().batch;
+
+    // Corrupt row 1's residual Variant bytes while row 0 remains valid.
+    let labels_idx = good.schema().index_of(COL_LABELS).unwrap();
+    let labels_arr = good.column(labels_idx).as_struct();
+    let residual = labels_arr.column_by_name("value").unwrap().as_binary_view();
+    let bad_residual = BinaryViewArray::from_iter_values([residual.value(0), &[0xff]]);
+    let bad_labels = StructArray::try_new(
+        labels_arr.fields().clone(),
+        vec![
+            Arc::clone(labels_arr.column_by_name("metadata").unwrap()),
+            Arc::new(bad_residual) as ArrayRef,
+            Arc::clone(labels_arr.column_by_name("typed_value").unwrap()),
+        ],
+        None,
+    )
+    .unwrap();
+    let mut cols = good.columns().to_vec();
+    cols[labels_idx] = Arc::new(bad_labels);
+    let bad_variant_batch = RecordBatch::try_new(good.schema(), cols).unwrap();
+
+    let table = MemTable::new(cfg.clone(), default_limits());
+    let mut app = table.appender();
+    assert!(matches!(
+        app.append_chunk_batch(&bad_variant_batch),
+        Err(Error::InvalidBatch(_))
+    ));
+    assert_eq!((table.series_bytes(), table.sample_bytes()), (0, 0));
+
+    // Empty metric name at row 1 must also fail before row 0 is registered.
+    let name_idx = good.schema().index_of(COL_NAME).unwrap();
+    let mut cols = good.columns().to_vec();
+    cols[name_idx] = Arc::new(StringViewArray::from(vec!["m_a", ""]));
+    let empty_name_batch = RecordBatch::try_new(good.schema(), cols).unwrap();
+    assert!(matches!(
+        app.append_chunk_batch(&empty_name_batch),
+        Err(Error::EmptyMetricName)
+    ));
+    assert_eq!((table.series_bytes(), table.sample_bytes()), (0, 0));
 }

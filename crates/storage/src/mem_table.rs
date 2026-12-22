@@ -27,7 +27,7 @@ use prometheus_schema::{BuiltBatch, Sample, SchemaConfig, SeriesBatchBuilder};
 use crate::batch::BatchLayout;
 use crate::budget::Budget;
 use crate::build::SeriesCounts;
-use crate::chunk_batch::resolve_chunk_batch;
+use crate::chunk_batch::ChunkBatch;
 use crate::log::{Log, SEGMENT_LEN, Segment, Table};
 use crate::series::{CanonicalLabels, SeriesRef, SeriesRegistry, SlotStates};
 use crate::{Error, Result, SealedTable, Snapshot};
@@ -554,35 +554,36 @@ impl Appender<'_> {
     /// Stages the samples of a canonical `chunk_hot_variant_v1` [`RecordBatch`], and returns how
     /// many samples were staged.
     ///
-    /// Registers each chunk row's series once (reading shredded hot labels directly from `Utf8View`
-    /// and residual labels from `Variant`), then copies each row's timestamp and value slices
-    /// directly into staged segments. Fails like [`append`](Self::append) and
-    /// [`MemTable::register`], or with [`Error::InvalidBatch`], staging either all samples or none.
+    /// Validates the schema, sample offsets, and every non-empty row's `Variant` labels before
+    /// reserving sample capacity, then registers each non-empty row's series once (reading shredded
+    /// hot labels directly from `Utf8View` and residual labels from `Variant`) and copies sample
+    /// slices into staged segments. Fails like [`append`](Self::append) and
+    /// [`MemTable::register`], or with [`Error::Schema`] / [`Error::InvalidBatch`], staging either
+    /// all samples or none. Series are only registered once the batch is validated and there is
+    /// room for all samples, but stay registered if a later registration fails.
     pub fn append_chunk_batch(&mut self, batch: &RecordBatch) -> Result<usize> {
-        let resolved = resolve_chunk_batch(batch, |name, labels| {
+        let Some(chunks) = ChunkBatch::open(batch)? else {
+            return Ok(0);
+        };
+        // Reserve memory before registering, so that rejected batches do not leave series behind.
+        let segments = self.allocate(chunks.num_samples())?;
+        let table = self.table;
+        let resolved = chunks.resolve(|name, labels| {
             // This reference needs no check: while this appender runs, the slot is not freed.
-            self.table
+            table
                 .register(name, labels.iter().copied())
                 .map(|series| series.index)
         })?;
-        let (Some(first), Some(last)) = (resolved.chunks.first(), resolved.chunks.last()) else {
-            return Ok(0);
-        };
-        // Arrow `ListArray` offsets are contiguous across consecutive rows and empty rows leave no
-        // gap, so all non-empty chunks cover one slice (including when `batch` is sliced).
-        let range = first.start..last.end;
-        debug_assert_eq!(range.len(), resolved.total_samples);
-        let segments = self.allocate(resolved.total_samples)?;
         self.stage(
             segments,
             resolved
                 .chunks
                 .iter()
-                .flat_map(|c| std::iter::repeat_n(c.slot, c.end - c.start)),
-            &resolved.timestamps[range.clone()],
-            &resolved.values[range],
+                .flat_map(|c| std::iter::repeat_n(c.slot, c.len)),
+            resolved.timestamps,
+            resolved.values,
         );
-        Ok(resolved.total_samples)
+        Ok(resolved.timestamps.len())
     }
 
     #[inline]
