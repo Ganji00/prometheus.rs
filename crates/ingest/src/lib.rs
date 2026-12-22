@@ -13,8 +13,8 @@
 
 //! Direct-to-Arrow ingestion normalization for Prometheus.rs.
 //!
-//! Decodes wire metric payloads into canonical `prometheus-schema` (`chunk_hot_variant_v1`)
-//! Apache Arrow `RecordBatch`es.
+//! Decodes wire metric payloads (currently Prometheus Remote Write `2.0-rc.7` via [`Rw2Decoder`])
+//! into canonical `prometheus-schema` (`chunk_hot_variant_v1`) Apache Arrow `RecordBatch`es.
 
 mod decompress;
 mod error;

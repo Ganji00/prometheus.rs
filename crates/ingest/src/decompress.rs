@@ -11,7 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! HTTP framing validation and bounded decompression for Remote Write 2.0 payloads.
+//! HTTP framing validation and bounded decompression for Remote Write `2.0-rc.7` payloads
+//! (`snappy` raw block and `zstd` without dictionaries; optional `gzip` is rejected with 415).
 
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 

@@ -11,13 +11,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Zero-copy Protobuf 3 wire parser for Prometheus Remote Write 2.0
+//! Zero-copy Protobuf 3 wire parser for Prometheus Remote Write `2.0-rc.7`
 //! ([`io.prometheus.write.v2`](https://buf.build/prometheus/prometheus/docs/main:io.prometheus.write.v2)).
 //!
 //! Decodes wire bytes matching upstream
 //! [`io/prometheus/write/v2/types.proto`](https://buf.build/prometheus/prometheus/file/main:io/prometheus/write/v2/types.proto)
-//! (verified against `prometheus/prometheus`
-//! [`f7088f16`](https://github.com/prometheus/prometheus/blob/f7088f164c024ac947f507fdd0e8a76dc49681da/prompb/io/prometheus/write/v2/types.proto))
+//! (`Version: v2.0-rc.5`, unchanged in `rc.6` and `rc.7`; verified against `prometheus/prometheus`
+//! [`f7088f16`](https://github.com/prometheus/prometheus/blob/f7088f164c024ac947f507fdd0e8a76dc49681da/prompb/io/prometheus/write/v2/types.proto),
+//! identical in `v3.17.0` / Go module `v0.317.0`)
 //! directly into reusable scratch buffers so steady-state decoding avoids per-symbol `String` and
 //! per-series `Vec` allocations without requiring `prost` or build-time protobuf codegen.
 

@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Direct-to-Arrow decoder for Prometheus Remote Write 2.0 (`io.prometheus.write.v2.Request`).
+//! Direct-to-Arrow decoder for Prometheus Remote Write `2.0-rc.7` (`io.prometheus.write.v2.Request`).
 
 use prometheus_schema::{COL_NAME, ChunkBatchBuilder, Sample};
 
@@ -495,8 +495,19 @@ fn validate_and_prepare_labels_inner(
     Ok((name_sym, expanded_bytes))
 }
 
-/// Reusable Remote Write 2.0 decoder converting HTTP/protobuf payloads directly
+/// Reusable Prometheus Remote Write decoder converting HTTP/protobuf payloads directly
 /// into canonical `chunk_hot_variant_v1` Apache Arrow `RecordBatch`es.
+///
+/// Targets the experimental
+/// [Remote-Write `2.0-rc.7`](https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/)
+/// specification
+/// ([`prometheus/docs@6d452728`](https://github.com/prometheus/docs/blob/6d4527289f73d3d94e9e4807589b481cb2155f92/docs/specs/prw/remote_write_spec_2_0.md))
+/// and the `io.prometheus.write.v2.Request` schema (`Version: v2.0-rc.5` in upstream
+/// `types.proto`, unchanged in `rc.6` and `rc.7`), matching `prometheus/prometheus`
+/// [`f7088f16`](https://github.com/prometheus/prometheus/commit/f7088f164c024ac947f507fdd0e8a76dc49681da)
+/// (`types.proto` is identical in `v3.17.0` / Go module `v0.317.0`). Accepts `none`, `stateless`,
+/// and `stateless-st` `Content-Type` modes and `snappy` or `zstd` bodies; RW 1.0
+/// `prometheus.WriteRequest` and optional `gzip` return HTTP 415.
 ///
 /// Each `TimeSeries` entry in a request is pushed independently without cross-entry grouping, so
 /// repeated entries sharing a canonical label set (including after stripping HA
