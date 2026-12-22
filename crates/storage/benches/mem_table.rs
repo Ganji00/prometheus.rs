@@ -261,7 +261,7 @@ fn main() {
     }
     for per_series in [1, 10, 100] {
         suite = suite.bench(
-            format!("AppendChunkBatch/rows=10k/samples_per_series={per_series}"),
+            format!("AppendChunkBatch/samples=10k/samples_per_series={per_series}"),
             move |b| {
                 let table = new_table();
                 let batch = chunk_batch(&series[..10_000 / per_series], per_series);
