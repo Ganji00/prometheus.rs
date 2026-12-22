@@ -14,7 +14,8 @@
 // Vendored from prometheus/prometheus prompb/io/prometheus/write/v2/types.proto
 // at commit f7088f164c024ac947f507fdd0e8a76dc49681da.
 // Only Go-specific gogoproto import/options (which do not affect wire encoding)
-// have been stripped for pure-Rust compilation with prost/protox.
+// have been stripped. Nothing compiles this file; it is kept as the pinned
+// wire-format reference for the hand-written parser in src/wire.rs.
 
 syntax = "proto3";
 
