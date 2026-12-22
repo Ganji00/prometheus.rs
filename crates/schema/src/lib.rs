@@ -59,5 +59,5 @@ pub enum Error {
     Arrow(#[from] arrow_schema::ArrowError),
 }
 
-/// Convenience result alias for [`Error`].
+/// Convenience result alias for [`enum@Error`].
 pub type Result<T> = std::result::Result<T, Error>;

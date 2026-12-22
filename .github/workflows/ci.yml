@@ -53,12 +53,14 @@ jobs:
         run: mise run lint
       - name: Run clippy (no default features)
         run: mise run lint-no-default
-      # Every other step passes --all-targets or builds test harnesses, which
-      # unifies [dev-dependencies] features. A plain build is the only step
+      # The clippy and test steps pass --all-targets or build test harnesses,
+      # which unifies [dev-dependencies] features. A plain build is the only step
       # that catches a crate relying on a feature only a dev-dependency turns
       # on.
       - name: Build (all features)
         run: mise run build
+      - name: Check rustdoc
+        run: mise run doc
       - name: Run tests (all features)
         run: mise run test
       - name: Run tests (no default features)
