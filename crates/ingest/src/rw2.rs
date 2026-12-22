@@ -58,11 +58,12 @@ pub struct Rw2ResponseHeaders {
     pub written_exemplars: u64,
 }
 
+// PLACEHOLDER(#58): reports 0 written histograms and exemplars until native histogram and exemplar
+// Arrow materialization lands.
 impl From<IngestStats> for Rw2ResponseHeaders {
     fn from(stats: IngestStats) -> Self {
         Self {
             written_samples: stats.written_samples,
-            // Native histograms and exemplars are not yet materialized into Arrow rows in MVP.
             written_histograms: 0,
             written_exemplars: 0,
         }

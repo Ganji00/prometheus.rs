@@ -390,6 +390,8 @@ fn parse_metadata_into(
     Ok(())
 }
 
+// PLACEHOLDER(#58): wire-validates exemplars without materializing them until Arrow exemplar
+// encoding lands.
 /// Validates wire encoding and symbol-table bounds for an `Exemplar` without allocating.
 ///
 /// Returns `Err(ProtoDecode)` for malformed wire bytes, `Ok(Some(InvalidRequest))` for invalid
@@ -455,6 +457,8 @@ fn validate_exemplar(
     Ok(None)
 }
 
+// PLACEHOLDER(#58): wire-validates native histograms without materializing them until Arrow
+// histogram encoding lands.
 /// Validates wire structure of a native `Histogram` submessage while histograms are skipped in MVP.
 fn validate_histogram(mut buf: &[u8]) -> Result<(), IngestError> {
     while !buf.is_empty() {
