@@ -471,7 +471,11 @@ mod tests {
                 "job",
                 Arc::new(LargeStringArray::from(vec!["a", "a", "a", "b"])),
             ),
-            ("metric", Arc::new(StringArray::from(vec!["up"; 4]))),
+            // Only the name tells the first two rows apart.
+            (
+                "metric",
+                Arc::new(StringArray::from(vec!["up", "down", "up", "up"])),
+            ),
             ("ts", Arc::new(Int64Array::from(vec![1, 2, 3, 4]))),
         ]);
         let layout = BatchLayout::new(MetricName::Column("metric".into()), "ts", "value");
@@ -480,12 +484,13 @@ mod tests {
             registered,
             [
                 series("up", &[("job", "a"), ("pod", "p-1")]),
+                series("down", &[("job", "a"), ("pod", "p-1")]),
                 series("up", &[("job", "a"), ("pod", "")]),
                 series("up", &[("job", "b"), ("pod", "")]),
             ]
         );
         let indexes: Vec<_> = samples.iter().map(|s| (s.0, s.1)).collect();
-        assert_eq!(indexes, [(0, 1), (0, 2), (1, 3), (2, 4)]);
+        assert_eq!(indexes, [(0, 1), (1, 2), (2, 3), (3, 4)]);
         assert!(is_stale_nan(samples[1].2));
     }
 

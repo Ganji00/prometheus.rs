@@ -207,6 +207,10 @@ pub(crate) struct Inner {
     max_table_segments: usize,
     series_idle_timeout: Duration,
     created: Instant,
+    /// Added to the time since `created`, so that tests can make time pass without depending on how
+    /// long the host has been up.
+    #[cfg(test)]
+    skipped: Duration,
     /// Shared with `registry`, so that appending does not need its lock. Declared before it, so that
     /// the registry drops the last reference and then releases the budget for it.
     states: Arc<SlotStates>,
@@ -244,6 +248,8 @@ impl MemTable {
             max_table_segments,
             series_idle_timeout: limits.series_idle_timeout,
             created: Instant::now(),
+            #[cfg(test)]
+            skipped: Duration::ZERO,
             states: Arc::clone(registry.states()),
             registry: RwLock::new(registry),
             budget: Arc::new(Budget::new(limits.max_sample_bytes, total)),
@@ -440,7 +446,10 @@ impl Inner {
     }
 
     fn now_ms(&self) -> u64 {
-        self.created.elapsed().as_millis() as u64
+        let elapsed = self.created.elapsed();
+        #[cfg(test)]
+        let elapsed = elapsed + self.skipped;
+        elapsed.as_millis() as u64
     }
 
     // No lock is held while calling code that can panic halfway through an update, so the data behind
@@ -1173,7 +1182,7 @@ mod tests {
 
     /// Makes `duration` pass for a table that nothing else refers to.
     fn advance(table: &mut MemTable, duration: Duration) {
-        Arc::get_mut(&mut table.inner).unwrap().created -= duration;
+        Arc::get_mut(&mut table.inner).unwrap().skipped += duration;
     }
 
     #[test]
@@ -1289,13 +1298,23 @@ mod tests {
         let mut table = table(EVICT_AT_ONCE);
         let up = table.register("up", []).unwrap();
         commit(&table, &[(up, 1, 1.0)]);
+        table.rotate();
+        commit(&table, &[(up, 2, 2.0)]);
         let mut snapshot = table.snapshot();
-        assert_eq!(flush_all(&table).len(), 1);
-        // `up` is retired, but the snapshot can still build its samples.
-        let last = snapshot.next().unwrap();
-        assert_eq!(rows(&last.build().unwrap()), [row("up", &[(1, 1.0)])]);
-        drop(last);
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(flush_all(&table).len(), 2);
 
+        // `up` is retired, but the snapshot can still build its samples, and keeps them after
+        // returning a table that is not its last.
+        let first = snapshot.next().unwrap();
+        assert_eq!(rows(&first.build().unwrap()), [row("up", &[(1, 1.0)])]);
+        drop(first);
+        table.rotate();
+        assert!(!table.is_unused());
+
+        let last = snapshot.next().unwrap();
+        assert_eq!(rows(&last.build().unwrap()), [row("up", &[(2, 2.0)])]);
+        drop(last);
         table.rotate();
         assert!(table.is_unused());
         assert!(snapshot.next().is_none());

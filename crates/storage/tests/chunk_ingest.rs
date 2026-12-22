@@ -32,12 +32,7 @@ use prometheus_schema::{
 use prometheus_storage::{Error, Limits, MemTable};
 
 fn default_limits() -> Limits {
-    Limits {
-        max_sample_bytes: 4 << 20,
-        max_table_samples: 65_536,
-        max_series_bytes: 4 << 20,
-        series_idle_timeout: Duration::from_secs(60),
-    }
+    Limits::new(4 << 20, 65_536, 4 << 20).with_series_idle_timeout(Duration::from_secs(60))
 }
 
 #[test]
@@ -315,12 +310,7 @@ fn append_chunk_batch_handles_sliced_batches_and_empty_sample_rows() {
 
 #[test]
 fn idle_registry_shrinks_after_churn_and_invalidates_stale_refs() {
-    let limits = Limits {
-        max_sample_bytes: 4 << 20,
-        max_table_samples: 65_536,
-        max_series_bytes: 512 << 10,
-        series_idle_timeout: Duration::ZERO,
-    };
+    let limits = Limits::new(4 << 20, 65_536, 512 << 10).with_series_idle_timeout(Duration::ZERO);
     let table = MemTable::new(SchemaConfig::default(), limits);
 
     // Register a burst of 400 series, commit one sample each, and record the peak series bytes.
@@ -382,13 +372,9 @@ fn append_chunk_batch_rejected_for_limits_registers_no_series() {
 
     // `AppenderFull`: table holds at most one segment (1024 samples); a 1025-sample batch must
     // fail before registering any of its series.
-    let appender_limited = MemTable::new(
-        cfg.clone(),
-        Limits {
-            max_table_samples: 1024,
-            ..default_limits()
-        },
-    );
+    let mut limits = default_limits();
+    limits.max_table_samples = 1024;
+    let appender_limited = MemTable::new(cfg.clone(), limits);
     let make_batch = |samples_per_row: usize| {
         let mut b = ChunkBatchBuilder::new(cfg.clone());
         for row in 0..2 {
@@ -417,13 +403,9 @@ fn append_chunk_batch_rejected_for_limits_registers_no_series() {
 
     // `SamplesFull`: sample budget allows only 1 segment; after reserving it, a chunk batch with
     // new series that needs another segment must fail without growing `series_bytes`.
-    let samples_limited = MemTable::new(
-        cfg.clone(),
-        Limits {
-            max_sample_bytes: 25_000,
-            ..default_limits()
-        },
-    );
+    let mut limits = default_limits();
+    limits.max_sample_bytes = 25_000;
+    let samples_limited = MemTable::new(cfg.clone(), limits);
     let existing = samples_limited.register("existing", []).unwrap();
     let mut app = samples_limited.appender();
     for ts in 0..1024 {
