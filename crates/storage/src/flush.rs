@@ -108,23 +108,34 @@ impl Drop for SealedTable {
 /// other, so that only one batch has to be in memory at a time. A series can appear in several batches.
 /// When they have samples with the same timestamp, the later batch wins.
 ///
-/// The samples count towards [`Limits::max_sample_bytes`](crate::Limits::max_sample_bytes) until their
-/// [`SnapshotTable`] or the snapshot is dropped, even if they are flushed in the meantime.
+/// The samples of a table count towards [`Limits::max_sample_bytes`](crate::Limits::max_sample_bytes),
+/// even if they are flushed in the meantime, until its [`SnapshotTable`] is dropped, or the snapshot if
+/// the table was never returned. Series that are evicted in the meantime stay in memory until the
+/// snapshot and every [`SnapshotTable`] it returned are dropped. The snapshot lets go of them as soon
+/// as it returns its last table.
 ///
 /// Neither the snapshot nor its tables borrow the [`MemTable`](crate::MemTable), so they can be moved to
 /// other threads or into streams.
 #[derive(Debug)]
 pub struct Snapshot {
     tables: vec::IntoIter<Arc<Table>>,
-    registration: Arc<Registration>,
+    /// `None` without tables, and once the last one is returned.
+    registration: Option<Arc<Registration>>,
 }
 
 impl Snapshot {
-    pub(crate) fn new(owner: Arc<Inner>, tables: Vec<Arc<Table>>) -> Self {
-        let oldest = tables.first().map(|table| table.id());
+    /// Registers the snapshot with `owner` if there are `tables`. Takes `owner` by reference, so
+    /// that an empty snapshot does not keep the table alive.
+    pub(crate) fn new(owner: &Arc<Inner>, tables: Vec<Arc<Table>>) -> Self {
+        let registration = tables.first().map(|table| {
+            Arc::new(Registration {
+                owner: Arc::clone(owner),
+                oldest: table.id(),
+            })
+        });
         Self {
             tables: tables.into_iter(),
-            registration: Arc::new(Registration { owner, oldest }),
+            registration,
         }
     }
 }
@@ -133,9 +144,15 @@ impl Iterator for Snapshot {
     type Item = SnapshotTable;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let table = self.tables.next()?;
+        let registration = if self.tables.len() == 0 {
+            self.registration.take()
+        } else {
+            self.registration.clone()
+        };
         Some(SnapshotTable {
-            table: self.tables.next()?,
-            registration: Arc::clone(&self.registration),
+            table,
+            registration: registration.expect("a snapshot with tables is registered"),
         })
     }
 
@@ -182,14 +199,12 @@ impl SnapshotTable {
 #[derive(Debug)]
 struct Registration {
     owner: Arc<Inner>,
-    /// Id of the first table, `None` if there were no samples.
-    oldest: Option<u64>,
+    /// Id of the first table.
+    oldest: u64,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Some(oldest) = self.oldest {
-            self.owner.log().finish_snapshot(oldest);
-        }
+        self.owner.log().finish_snapshot(self.oldest);
     }
 }

@@ -281,9 +281,14 @@ impl MemTable {
         self.inner.registry().bytes()
     }
 
-    /// Returns true if the table holds neither samples nor series.
-    pub(crate) fn is_unused(&self) -> bool {
-        self.sample_bytes() == 0 && self.inner.registry().is_empty()
+    /// Returns true if the table holds neither samples nor series, and no sealed table or snapshot
+    /// refers to it.
+    pub(crate) fn is_unused(&mut self) -> bool {
+        Arc::get_mut(&mut self.inner).is_some_and(|inner| {
+            let registry = inner.registry.get_mut();
+            let registry = registry.unwrap_or_else(PoisonError::into_inner);
+            inner.budget.used() == 0 && registry.is_empty()
+        })
     }
 
     /// Returns an id that is higher than that of every table sealed so far.
@@ -296,7 +301,7 @@ impl MemTable {
     /// This neither copies samples nor builds batches yet, and does not block writers.
     pub fn snapshot(&self) -> Snapshot {
         let tables = self.inner.log().start_snapshot();
-        Snapshot::new(Arc::clone(&self.inner), tables)
+        Snapshot::new(&self.inner, tables)
     }
 
     /// Seals the active table, so that [`next_flush`](Self::next_flush) returns it.
@@ -1139,7 +1144,7 @@ mod tests {
 
     #[test]
     fn eviction_frees_series_at_once_unless_something_older_is_left() {
-        let table = table(EVICT_AT_ONCE);
+        let mut table = table(EVICT_AT_ONCE);
         table.register("a", []).unwrap();
         table.rotate();
         assert!(table.is_unused());
@@ -1147,7 +1152,7 @@ mod tests {
         table.register("b", []).unwrap();
         let appender = table.appender();
         table.rotate();
-        assert!(!table.is_unused());
+        assert!(!table.inner.registry().is_empty());
         drop(appender);
         table.rotate();
         assert!(table.is_unused());
@@ -1157,6 +1162,66 @@ mod tests {
         commit(&table, &[(up, 1, 1.0)]);
         assert_eq!(flush_all(&table).len(), 1);
         assert!(table.is_unused());
+    }
+
+    #[test]
+    fn idle_time_counts_until_the_oldest_unflushed_table_was_sealed() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let mut table = table(Limits {
+            series_idle_timeout: 100 * SECOND,
+            ..LIMITS
+        });
+        let flushed = table.register("flushed", []).unwrap();
+        let waiting = table.register("waiting", []).unwrap();
+        commit(&table, &[(flushed, 1, 1.0)]);
+        table.rotate();
+        advance(&mut table, 150 * SECOND);
+
+        // The table sealed 150 seconds ago is not flushed yet and could hold samples of either
+        // series, so neither is idle.
+        table.rotate();
+        let mut appender = table.appender();
+        appender.append(waiting, Sample::new(2, 2.0)).unwrap();
+        drop(appender);
+
+        // `flushed` was last used when its table was sealed, not when the flush finished.
+        table.next_flush().unwrap().finish();
+        assert!(matches!(
+            table.appender().append(flushed, Sample::new(2, 2.0)),
+            Err(Error::UnknownSeries)
+        ));
+    }
+
+    #[test]
+    fn only_tables_that_nothing_else_refers_to_are_unused() {
+        let mut table = table(EVICT_AT_ONCE);
+        // An empty snapshot does not refer to the table.
+        let empty = table.snapshot();
+        assert!(table.is_unused());
+        drop(empty);
+
+        // Like a sealed table whose flush is still finishing.
+        let finishing = Arc::clone(&table.inner);
+        assert!(!table.is_unused());
+        drop(finishing);
+        assert!(table.is_unused());
+    }
+
+    #[test]
+    fn snapshots_let_go_of_series_once_they_return_their_last_table() {
+        let mut table = table(EVICT_AT_ONCE);
+        let up = table.register("up", []).unwrap();
+        commit(&table, &[(up, 1, 1.0)]);
+        let mut snapshot = table.snapshot();
+        assert_eq!(flush_all(&table).len(), 1);
+        // `up` is retired, but the snapshot can still build its samples.
+        let last = snapshot.next().unwrap();
+        assert_eq!(rows(&last.build().unwrap()), [row("up", &[(1, 1.0)])]);
+        drop(last);
+
+        table.rotate();
+        assert!(table.is_unused());
+        assert!(snapshot.next().is_none());
     }
 
     #[test]

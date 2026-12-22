@@ -385,14 +385,23 @@ mod tests {
     fn segment(budget: &Arc<Budget>, timestamps: std::ops::Range<usize>) -> Segment {
         let mut segment = Segment::new(budget).unwrap();
         for i in timestamps {
-            segment.push(0, Sample::new(i as i64, 0.0));
+            segment.push(i as u32, Sample::new(i as i64, i as f64));
         }
         segment
     }
 
-    fn timestamps(tables: &[Arc<Table>]) -> Vec<i64> {
+    /// Returns the `(series, timestamp, value)` of every sample, which [`segment`] makes all equal.
+    fn samples(tables: &[Arc<Table>]) -> Vec<(u32, i64, f64)> {
         let segments = tables.iter().flat_map(|table| table.segments());
-        segments.flat_map(|s| s.timestamps.clone()).collect()
+        let samples = segments.flat_map(|s| {
+            let columns = s.series.iter().zip(&s.timestamps).zip(&s.values);
+            columns.map(|((&series, &timestamp), &value)| (series, timestamp, value))
+        });
+        samples.collect()
+    }
+
+    fn expected(timestamps: std::ops::Range<usize>) -> Vec<(u32, i64, f64)> {
+        timestamps.map(|i| (i as u32, i as i64, i as f64)).collect()
     }
 
     fn commit(log: &mut Log, budget: &Arc<Budget>, timestamps: std::ops::Range<usize>) {
@@ -415,8 +424,7 @@ mod tests {
             assert_eq!(table.len(), next);
             assert_eq!(budget.used(), next.div_ceil(SEGMENT_LEN) * SEGMENT_BYTES);
         }
-        let expected: Vec<i64> = (0..next as i64).collect();
-        assert_eq!(timestamps(&[Arc::new(table)]), expected);
+        assert_eq!(samples(&[Arc::new(table)]), expected(0..next));
         assert_eq!(budget.used(), 0);
     }
 
@@ -427,7 +435,7 @@ mod tests {
         commit(&mut log, &budget, 0..1);
         let snapshot = log.start_snapshot();
         commit(&mut log, &budget, 1..2);
-        assert_eq!(timestamps(&snapshot), [0]);
+        assert_eq!(samples(&snapshot), expected(0..1));
         assert_eq!(budget.used(), 2 * SEGMENT_BYTES);
 
         log.finish_snapshot(snapshot[0].id());
@@ -435,12 +443,13 @@ mod tests {
         assert_eq!(budget.used(), SEGMENT_BYTES);
         commit(&mut log, &budget, 2..3);
         assert_eq!(budget.used(), SEGMENT_BYTES);
-        assert_eq!(timestamps(&log.start_snapshot()), [0, 1, 2]);
+        assert_eq!(samples(&log.start_snapshot()), expected(0..3));
     }
 
     #[test]
     fn snapshots_during_commits_leave_segments_at_least_half_full() {
-        for len in [1, 7, 400, 513, 1000, SEGMENT_LEN] {
+        // Half a segment is the longest commit that still fits next to a shared segment of its length.
+        for len in [1, 7, 400, SEGMENT_LEN / 2, 513, 1000, SEGMENT_LEN] {
             let budget = Arc::new(Budget::new(200 * SEGMENT_BYTES, None));
             let mut log = Log::new(100 * SEGMENT_LEN, 0);
             let mut committed = 0;
@@ -448,7 +457,7 @@ mod tests {
                 // Every commit finds its last segment shared.
                 let snapshot = log.start_snapshot();
                 commit(&mut log, &budget, committed..committed + len);
-                assert_eq!(timestamps(&snapshot).len(), committed);
+                assert_eq!(samples(&snapshot), expected(0..committed));
                 committed += len;
                 if let Some(oldest) = snapshot.first() {
                     log.finish_snapshot(oldest.id());
@@ -456,8 +465,15 @@ mod tests {
             }
             let max_segments = (2 * committed).div_ceil(SEGMENT_LEN) + 1;
             assert!(budget.used() <= max_segments * SEGMENT_BYTES, "{len}");
-            let expected: Vec<i64> = (0..committed as i64).collect();
-            assert_eq!(timestamps(&log.start_snapshot()), expected);
+            let tables = log.start_snapshot();
+            assert_eq!(samples(&tables), expected(0..committed));
+            for table in &tables {
+                let lens: Vec<_> = table.segments().map(Segment::len).collect();
+                assert!(
+                    lens.windows(2).all(|w| w[0] + w[1] > SEGMENT_LEN),
+                    "{len}: {lens:?}"
+                );
+            }
         }
     }
 
