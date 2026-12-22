@@ -20,6 +20,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 benchfmt = { workspace = true }
+parquet-variant-compute = { workspace = true }
 
 [[bench]]
 name = "mem_table"

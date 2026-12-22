@@ -49,7 +49,9 @@ pub enum Error {
     /// There are already [`TenantLimits::max_tenants`](crate::TenantLimits::max_tenants) tenants.
     #[error("too many tenants")]
     TooManyTenants,
-    /// An Arrow batch does not match its [`BatchLayout`](crate::BatchLayout).
+    /// An Arrow batch does not match its [`BatchLayout`](crate::BatchLayout), or a batch passed to
+    /// [`Appender::append_chunk_batch`](crate::Appender::append_chunk_batch) is a malformed
+    /// `chunk_hot_variant_v1` batch.
     #[error("invalid batch: {0}")]
     InvalidBatch(String),
     /// Two different label sets hash to the same `series_id`, so the schema cannot tell them apart.
@@ -63,7 +65,9 @@ pub enum Error {
     /// The table cannot address more series, or the label set of one series is larger than 4 GiB.
     #[error("{0} exceeds the u32 limit")]
     LimitExceeded(&'static str),
-    /// Building the Arrow batch failed.
+    /// Building the Arrow batch failed, or the schema of a batch passed to
+    /// [`Appender::append_chunk_batch`](crate::Appender::append_chunk_batch) is not
+    /// `chunk_hot_variant_v1`.
     #[error(transparent)]
     Schema(#[from] prometheus_schema::Error),
 }

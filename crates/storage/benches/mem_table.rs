@@ -241,7 +241,10 @@ fn main() {
             suite = suite.bench(
                 format!("AppendBatch/rows=10k/labels={kind}/samples_per_series={per_series}"),
                 move |b| {
+                    // Register the series up front: `rollback` keeps them, so otherwise only the
+                    // first iteration would pay for registering.
                     let table = new_table();
+                    register_all(&table, &series[..10_000 / per_series], 1);
                     let batch = arrow_batch(&series[..10_000 / per_series], per_series, dictionary);
                     let name = MetricName::Column("name".to_owned());
                     let layout = BatchLayout::new(name, "timestamp", "value");
@@ -263,7 +266,9 @@ fn main() {
         suite = suite.bench(
             format!("AppendChunkBatch/samples=10k/samples_per_series={per_series}"),
             move |b| {
+                // Register the series up front, as for `AppendBatch`.
                 let table = new_table();
+                register_all(&table, &series[..10_000 / per_series], 1);
                 let batch = chunk_batch(&series[..10_000 / per_series], per_series);
                 b.report_allocs();
                 b.set_bytes((10_000 * size_of::<Sample>()) as u64);

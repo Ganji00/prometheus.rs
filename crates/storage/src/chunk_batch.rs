@@ -153,6 +153,11 @@ impl<'a> ChunkBatch<'a> {
             .column_by_name("metadata")
             .ok_or_else(|| Error::InvalidBatch("`labels` missing `metadata` column".to_owned()))?
             .as_binary_view();
+        if metadata.null_count() > 0 {
+            return Err(Error::InvalidBatch(
+                "`labels.metadata` must not contain nulls".to_owned(),
+            ));
+        }
         let residual = labels_struct
             .column_by_name("value")
             .ok_or_else(|| Error::InvalidBatch("`labels` missing `value` column".to_owned()))?
@@ -221,14 +226,25 @@ impl<'a> ChunkBatch<'a> {
             if names.value(row).is_empty() {
                 return Err(Error::EmptyMetricName);
             }
-            if typed_struct.is_some_and(|t| !t.is_null(row)) {
+            // Follow `parquet-variant-compute::unshred_variant`: a null `typed_value` struct means
+            // the row is unshredded and all labels are in the residual object.
+            let shredded = typed_struct.is_some_and(|t| !t.is_null(row));
+            if shredded {
                 for &(key, hot_struct, fallback, sv) in &hot_cols {
-                    if hot_struct.is_null(row) || !sv.is_null(row) {
+                    if hot_struct.is_null(row) {
                         continue;
                     }
-                    if let Some(fb) = fallback
-                        && !fb.is_null(row)
-                    {
+                    let fb = fallback.filter(|fb| !fb.is_null(row));
+                    if !sv.is_null(row) {
+                        // A string is never partially shredded, so only one of them may be set.
+                        if fb.is_some() {
+                            return Err(Error::InvalidBatch(format!(
+                                "hot label `{key}` at row {row} has both `value` and `typed_value`"
+                            )));
+                        }
+                        continue;
+                    }
+                    if let Some(fb) = fb {
                         let vm = validated_meta(row)?;
                         let v = Variant::try_new_with_metadata(vm, fb.value(row)).map_err(|e| {
                             Error::InvalidBatch(format!(
@@ -243,7 +259,14 @@ impl<'a> ChunkBatch<'a> {
                     }
                 }
             }
-            if !residual.is_null(row) {
+            if residual.is_null(row) {
+                // Only shredded rows may keep all their labels in `typed_value`.
+                if !shredded {
+                    return Err(Error::InvalidBatch(format!(
+                        "residual labels at unshredded row {row} must not be null"
+                    )));
+                }
+            } else {
                 let vm = validated_meta(row)?;
                 let v = Variant::try_new_with_metadata(vm, residual.value(row)).map_err(|e| {
                     Error::InvalidBatch(format!("invalid residual Variant at row {row}: {e}"))
@@ -251,6 +274,11 @@ impl<'a> ChunkBatch<'a> {
                 match v {
                     Variant::Object(obj) => {
                         for (k, val) in obj.iter() {
+                            if shredded && hot_cols.iter().any(|&(hot, ..)| hot == k) {
+                                return Err(Error::InvalidBatch(format!(
+                                    "label `{k}` at row {row} is in both `typed_value` and `value`"
+                                )));
+                            }
                             string_value(val).ok_or_else(|| {
                                 Error::InvalidBatch(format!(
                                     "residual label `{k}` at row {row} is not a string"
@@ -258,7 +286,6 @@ impl<'a> ChunkBatch<'a> {
                             })?;
                         }
                     }
-                    Variant::Null => {}
                     other => {
                         return Err(Error::InvalidBatch(format!(
                             "expected residual Variant object at row {row}, got {other:?}"

@@ -23,8 +23,10 @@ use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, Float64Array, ListArray, RecordBatch,
     StringArray, StringViewArray, StructArray,
 };
-use arrow_buffer::OffsetBuffer;
+use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema};
+use parquet_variant::{Variant, VariantBuilder};
+use parquet_variant_compute::{VariantArray, unshred_variant};
 use prometheus_schema::{
     COL_LABELS, COL_NAME, COL_SAMPLES, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample,
     SchemaConfig, hot_variant_schema,
@@ -33,6 +35,149 @@ use prometheus_storage::{Error, Limits, MemTable};
 
 fn default_limits() -> Limits {
     Limits::new(4 << 20, 65_536, 4 << 20).with_series_idle_timeout(Duration::from_secs(60))
+}
+
+/// Metric name and sorted labels of one series.
+type SeriesLabels = (String, Vec<(String, String)>);
+
+/// Decodes every row of a built batch into its metric name and labels.
+fn decode_series(batch: &RecordBatch) -> Vec<SeriesLabels> {
+    let names = batch.column_by_name(COL_NAME).unwrap().as_string_view();
+    let column = batch.column_by_name(COL_LABELS).unwrap();
+    let labels = unshred_variant(&VariantArray::try_new(column).unwrap()).unwrap();
+    (0..labels.len())
+        .map(|row| {
+            let value = labels.value(row);
+            let mut pairs: Vec<_> = value
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.to_owned(), v.as_string().unwrap().to_owned()))
+                .collect();
+            pairs.sort();
+            (names.value(row).to_owned(), pairs)
+        })
+        .collect()
+}
+
+fn series(name: &str, labels: &[(&str, &str)]) -> SeriesLabels {
+    let mut pairs: Vec<_> = labels
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    pairs.sort();
+    (name.to_owned(), pairs)
+}
+
+/// Returns `batch` with its `labels` column replaced, keeping the field's extension metadata.
+fn with_labels(batch: &RecordBatch, labels: StructArray) -> RecordBatch {
+    let idx = batch.schema().index_of(COL_LABELS).unwrap();
+    let mut fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields[idx] = Field::new(COL_LABELS, DataType::Struct(labels.fields().clone()), false)
+        .with_metadata(fields[idx].metadata().clone());
+    let mut cols = batch.columns().to_vec();
+    cols[idx] = Arc::new(labels);
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
+}
+
+/// Encodes one row's `Variant` metadata and residual value.
+fn residual_object(labels: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>) {
+    let mut builder = VariantBuilder::new();
+    let mut object = builder.new_object();
+    for &(k, v) in labels {
+        object.insert(k, v);
+    }
+    object.finish();
+    builder.finish()
+}
+
+/// Encodes a non-object residual `Variant`.
+fn residual_variant(value: Variant<'_, '_>) -> (Vec<u8>, Vec<u8>) {
+    let mut builder = VariantBuilder::new();
+    builder.append_value(value);
+    builder.finish()
+}
+
+/// Encodes a string `Variant` value, which does not depend on the row's metadata.
+fn string_variant(value: &str) -> Vec<u8> {
+    residual_variant(Variant::from(value)).1
+}
+
+/// One row of a hand-built `labels` column with a single shredded hot label, `job`.
+#[derive(Default)]
+struct JobRow {
+    /// `labels.typed_value` is null, so the row is unshredded.
+    unshredded: bool,
+    /// `labels.typed_value.job` is null.
+    job_null: bool,
+    typed: Option<&'static str>,
+    fallback: Option<Vec<u8>>,
+    /// Row `Variant` metadata and residual value; `None` makes the residual value null.
+    residual: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Builds a `labels` column whose hot label `job` and residual are taken from `rows`.
+fn job_labels(rows: &[JobRow]) -> StructArray {
+    let empty_meta = residual_object(&[]).0;
+    let metadata = BinaryViewArray::from_iter_values(rows.iter().map(|r| {
+        r.residual
+            .as_ref()
+            .map_or(empty_meta.as_slice(), |(m, _)| m.as_slice())
+    }));
+    let residual: BinaryViewArray = rows
+        .iter()
+        .map(|r| r.residual.as_ref().map(|(_, v)| v.as_slice()))
+        .collect();
+    let fallback: BinaryViewArray = rows.iter().map(|r| r.fallback.as_deref()).collect();
+    let typed = StringViewArray::from(rows.iter().map(|r| r.typed).collect::<Vec<_>>());
+    let job_fields = Fields::from(vec![
+        Field::new("value", DataType::BinaryView, true),
+        Field::new("typed_value", DataType::Utf8View, true),
+    ]);
+    let job_nulls = NullBuffer::from_iter(rows.iter().map(|r| !r.job_null));
+    let job = StructArray::try_new(
+        job_fields.clone(),
+        vec![Arc::new(fallback) as ArrayRef, Arc::new(typed)],
+        Some(job_nulls),
+    )
+    .unwrap();
+    let typed_fields = Fields::from(vec![Field::new("job", DataType::Struct(job_fields), true)]);
+    let typed_nulls = NullBuffer::from_iter(rows.iter().map(|r| !r.unshredded));
+    let typed_struct =
+        StructArray::try_new(typed_fields.clone(), vec![Arc::new(job)], Some(typed_nulls)).unwrap();
+    StructArray::try_new(
+        Fields::from(vec![
+            Field::new("metadata", DataType::BinaryView, false),
+            Field::new("value", DataType::BinaryView, true),
+            Field::new("typed_value", DataType::Struct(typed_fields), true),
+        ]),
+        vec![
+            Arc::new(metadata) as ArrayRef,
+            Arc::new(residual),
+            Arc::new(typed_struct),
+        ],
+        None,
+    )
+    .unwrap()
+}
+
+/// Canonical batch with `rows` series `m0`, `m1`, ... of one sample each, sorted by name.
+fn job_batch(cfg: &SchemaConfig, rows: usize) -> RecordBatch {
+    let mut b = ChunkBatchBuilder::new(cfg.clone());
+    for row in 0..rows {
+        b.push_series(
+            &format!("m{row}"),
+            [("job", "x")],
+            [Sample::new(row as i64, row as f64)],
+        )
+        .unwrap();
+    }
+    b.finish().unwrap().batch
 }
 
 #[test]
@@ -250,6 +395,7 @@ fn append_chunk_batch_handles_sliced_batches_and_empty_sample_rows() {
     assert!(table.rotate());
     let built = table.next_flush().unwrap().build().unwrap();
     assert_eq!(built.batch.num_rows(), 1);
+    assert_eq!(decode_series(&built.batch), [series("m", &[("job", "b")])]);
     let inner = built
         .batch
         .column_by_name(COL_SAMPLES)
@@ -265,9 +411,18 @@ fn append_chunk_batch_handles_sliced_batches_and_empty_sample_rows() {
             .as_ref(),
         &[3]
     );
+    assert_eq!(
+        inner
+            .column(1)
+            .as_primitive::<Float64Type>()
+            .values()
+            .as_ref(),
+        &[3.0]
+    );
 
     // Replace the `samples` list with an empty middle row (`[0, 2, 2, 4]`) to verify skipping it
-    // preserves the remaining rows and sample slices.
+    // preserves the remaining rows and sample slices. The empty row also gets an empty metric name
+    // and a corrupt residual `Variant`, which must be neither validated nor registered.
     let samples_idx = batch.schema().index_of(COL_SAMPLES).unwrap();
     let orig_list = batch.column(samples_idx).as_list::<i32>();
     let DataType::List(item_field) = orig_list.data_type().clone() else {
@@ -282,12 +437,34 @@ fn append_chunk_batch_handles_sliced_batches_and_empty_sample_rows() {
     .unwrap();
     let mut cols = batch.columns().to_vec();
     cols[samples_idx] = Arc::new(with_empty_row);
+    let name_idx = batch.schema().index_of(COL_NAME).unwrap();
+    cols[name_idx] = Arc::new(StringViewArray::from(vec!["m", "", "m"]));
     let gapped = RecordBatch::try_new(batch.schema(), cols).unwrap();
+    let labels_arr = gapped.column_by_name(COL_LABELS).unwrap().as_struct();
+    let bad_residual: BinaryViewArray =
+        vec![None, Some(&[0xff_u8][..]), None].into_iter().collect();
+    let gapped = with_labels(
+        &gapped,
+        StructArray::try_new(
+            labels_arr.fields().clone(),
+            vec![
+                Arc::clone(labels_arr.column_by_name("metadata").unwrap()),
+                Arc::new(bad_residual) as ArrayRef,
+                Arc::clone(labels_arr.column_by_name("typed_value").unwrap()),
+            ],
+            None,
+        )
+        .unwrap(),
+    );
 
-    let table2 = MemTable::new(cfg, default_limits());
+    let table2 = MemTable::new(cfg.clone(), default_limits());
     let mut app2 = table2.appender();
     assert_eq!(app2.append_chunk_batch(&gapped).unwrap(), 4);
     app2.commit();
+    let expected = MemTable::new(cfg, default_limits());
+    expected.register("m", [("job", "a")]).unwrap();
+    expected.register("m", [("job", "c")]).unwrap();
+    assert_eq!(table2.series_bytes(), expected.series_bytes());
     assert!(table2.rotate());
     let built2 = table2.next_flush().unwrap().build().unwrap();
     assert_eq!(built2.batch.num_rows(), 2);
@@ -305,6 +482,10 @@ fn append_chunk_batch_handles_sliced_batches_and_empty_sample_rows() {
             .values()
             .as_ref(),
         &[1, 2, 3, 4]
+    );
+    assert_eq!(
+        decode_series(&built2.batch),
+        [series("m", &[("job", "a")]), series("m", &[("job", "c")])]
     );
 }
 
@@ -474,4 +655,191 @@ fn append_chunk_batch_malformed_later_row_registers_no_series() {
         Err(Error::EmptyMetricName)
     ));
     assert_eq!((table.series_bytes(), table.sample_bytes()), (0, 0));
+}
+
+#[test]
+fn append_chunk_batch_decodes_fallbacks_masks_and_long_strings() {
+    let cfg = SchemaConfig::new(["job"]).unwrap();
+    // Longer than 63 bytes, so encoded as `Variant::String` instead of `Variant::ShortString`.
+    let long = "a-label-value-that-is-longer-than-sixty-three-bytes-to-need-a-long-string";
+    assert!(long.len() > 63);
+    let rows = [
+        // Typed hot label, and a long residual value.
+        JobRow {
+            typed: Some("api"),
+            residual: Some(residual_object(&[("zone", long)])),
+            ..JobRow::default()
+        },
+        // Short and long hot-label fallbacks, with different residual keys and so different
+        // metadata from the previous row.
+        JobRow {
+            fallback: Some(string_variant("fb")),
+            residual: Some(residual_object(&[("a", "1")])),
+            ..JobRow::default()
+        },
+        JobRow {
+            fallback: Some(string_variant(long)),
+            residual: Some(residual_object(&[("b", "2")])),
+            ..JobRow::default()
+        },
+        // A null hot-label struct masks its typed value.
+        JobRow {
+            job_null: true,
+            typed: Some("masked"),
+            residual: Some(residual_object(&[("c", "3")])),
+            ..JobRow::default()
+        },
+        // An unshredded row keeps every label, hot ones too, in the residual object, and ignores
+        // the typed value under the null mask.
+        JobRow {
+            unshredded: true,
+            typed: Some("masked"),
+            residual: Some(residual_object(&[("d", "4"), ("job", "residual")])),
+            ..JobRow::default()
+        },
+        // Null typed value without fallback: the hot label is missing.
+        JobRow {
+            residual: Some(residual_object(&[("e", "5")])),
+            ..JobRow::default()
+        },
+        // Shredded row with only hot labels has a null residual.
+        JobRow {
+            typed: Some("only-hot"),
+            ..JobRow::default()
+        },
+        // An unshredded row without a residual `job` has no `job` label.
+        JobRow {
+            unshredded: true,
+            typed: Some("masked"),
+            residual: Some(residual_object(&[("f", "6")])),
+            ..JobRow::default()
+        },
+    ];
+    let batch = with_labels(&job_batch(&cfg, rows.len()), job_labels(&rows));
+
+    let table = MemTable::new(cfg, default_limits());
+    let mut app = table.appender();
+    assert_eq!(app.append_chunk_batch(&batch).unwrap(), rows.len());
+    app.commit();
+    assert!(table.rotate());
+    let built = table.next_flush().unwrap().build().unwrap();
+    let mut got = decode_series(&built.batch);
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            series("m0", &[("job", "api"), ("zone", long)]),
+            series("m1", &[("a", "1"), ("job", "fb")]),
+            series("m2", &[("b", "2"), ("job", long)]),
+            series("m3", &[("c", "3")]),
+            series("m4", &[("d", "4"), ("job", "residual")]),
+            series("m5", &[("e", "5")]),
+            series("m6", &[("job", "only-hot")]),
+            series("m7", &[("f", "6")]),
+        ]
+    );
+}
+
+#[test]
+fn append_chunk_batch_rejects_malformed_shredding_and_registers_no_series() {
+    let cfg = SchemaConfig::new(["job"]).unwrap();
+    let valid = || JobRow {
+        typed: Some("api"),
+        residual: Some(residual_object(&[("zone", "a")])),
+        ..JobRow::default()
+    };
+    let cases = [
+        (
+            "typed value and fallback both set",
+            JobRow {
+                fallback: Some(string_variant("fb")),
+                ..valid()
+            },
+        ),
+        (
+            "hot label repeated in residual",
+            JobRow {
+                residual: Some(residual_object(&[("job", "other")])),
+                ..valid()
+            },
+        ),
+        (
+            "residual is a Variant null",
+            JobRow {
+                residual: Some(residual_variant(Variant::Null)),
+                ..valid()
+            },
+        ),
+        (
+            "residual is not an object",
+            JobRow {
+                residual: Some(residual_variant(Variant::from("x"))),
+                ..valid()
+            },
+        ),
+        (
+            "fallback is not a string",
+            JobRow {
+                typed: None,
+                fallback: Some(residual_variant(Variant::from(1i64)).1),
+                ..valid()
+            },
+        ),
+        (
+            "unshredded row with null residual",
+            JobRow {
+                unshredded: true,
+                residual: None,
+                ..valid()
+            },
+        ),
+    ];
+    for (case, bad) in cases {
+        // Row 0 is valid, so a check that runs too late would leave it registered.
+        let batch = with_labels(&job_batch(&cfg, 2), job_labels(&[valid(), bad]));
+        let table = MemTable::new(cfg.clone(), default_limits());
+        let mut app = table.appender();
+        let res = app.append_chunk_batch(&batch);
+        assert!(
+            matches!(res, Err(Error::InvalidBatch(_))),
+            "{case}: {res:?}"
+        );
+        assert_eq!(
+            (table.series_bytes(), table.sample_bytes()),
+            (0, 0),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn append_chunk_batch_series_full_releases_reserved_samples() {
+    // Room for a few series only, so registration fails partway through the batch.
+    let limits = Limits::new(4 << 20, 65_536, 2 << 10);
+    let cfg = SchemaConfig::default();
+    let mut b = ChunkBatchBuilder::new(cfg.clone());
+    for row in 0..100 {
+        let instance = format!("pod-{row:03}");
+        b.push_series(
+            "up",
+            [("instance", instance.as_str())],
+            [Sample::new(1, 1.0)],
+        )
+        .unwrap();
+    }
+    let batch = b.finish().unwrap().batch;
+
+    let table = MemTable::new(cfg, limits);
+    let mut app = table.appender();
+    assert!(matches!(
+        app.append_chunk_batch(&batch),
+        Err(Error::SeriesFull)
+    ));
+    // The segments reserved for the batch are released, while the series registered before the
+    // failure stay, as documented.
+    assert_eq!(table.sample_bytes(), 0);
+    assert!(table.series_bytes() > 0);
+    assert!(app.is_empty());
+    app.commit();
+    assert_eq!(table.len(), 0);
 }

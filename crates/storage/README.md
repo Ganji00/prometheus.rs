@@ -32,7 +32,7 @@ while let Some(sealed) = table.next_flush() {
 ### Writing
 
 - `register` hashes the label set and returns a small copyable `SeriesRef`. Keep it for later appends.
-- `append` stages one sample, `append_columns` stages slices, and `append_batch` stages an Arrow batch of another schema that a `BatchLayout` describes.
+- `append` stages one sample, `append_columns` stages slices, `append_batch` stages an Arrow batch of another schema that a `BatchLayout` describes, and `append_chunk_batch` stages a canonical `chunk_hot_variant_v1` Arrow batch directly.
 - `commit` moves the staged columns to the active table under one short lock. It cannot fail, and is never split between tables.
 
 ### Consistency
