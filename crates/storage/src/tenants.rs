@@ -22,7 +22,10 @@ use crate::budget::Budget;
 use crate::{Error, Limits, MemTable, Result};
 
 /// Hard limits of a [`Tenants`] collection.
+///
+/// Create it with [`new`](Self::new), so that adding a limit later does not break callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TenantLimits {
     /// Bytes for the samples and series of all tenants together.
     ///
@@ -34,6 +37,18 @@ pub struct TenantLimits {
     /// Limits of each tenant, unless it is created with
     /// [`table_with_limits`](Tenants::table_with_limits).
     pub per_tenant: Limits,
+}
+
+impl TenantLimits {
+    /// Returns limits for up to `max_tenants` tenants with `per_tenant` limits each, which use at most
+    /// `max_total_bytes` together.
+    pub const fn new(max_total_bytes: usize, max_tenants: usize, per_tenant: Limits) -> Self {
+        Self {
+            max_total_bytes,
+            max_tenants,
+            per_tenant,
+        }
+    }
 }
 
 /// One [`MemTable`] per tenant, each with its own limits, below a shared limit for all of them.
@@ -53,16 +68,12 @@ pub struct TenantLimits {
 /// # fn main() -> prometheus_storage::Result<()> {
 /// let tenants = Tenants::new(
 ///     SchemaConfig::default(),
-///     TenantLimits {
-///         max_total_bytes: 1 << 30,
-///         max_tenants: 1_000,
-///         per_tenant: Limits {
-///             max_sample_bytes: 64 << 20,
-///             max_table_samples: 1 << 19,
-///             max_series_bytes: 32 << 20,
-///             series_idle_timeout: Duration::from_secs(15 * 60),
-///         },
-///     },
+///     TenantLimits::new(
+///         1 << 30,
+///         1_000,
+///         Limits::new(64 << 20, 1 << 19, 32 << 20)
+///             .with_series_idle_timeout(Duration::from_secs(15 * 60)),
+///     ),
 /// );
 ///
 /// let table = tenants.table("team-a")?;

@@ -12,12 +12,9 @@ Appender --commit--> active table --rotate--> sealed tables --next_flush, build,
 ```
 
 ```rust
-let limits = Limits {
-    max_sample_bytes: 256 << 20,
-    max_table_samples: 1 << 20,
-    max_series_bytes: 64 << 20,
-    series_idle_timeout: Duration::from_secs(15 * 60),
-};
+// Bytes for samples, samples per table, bytes for series.
+let limits = Limits::new(256 << 20, 1 << 20, 64 << 20)
+    .with_series_idle_timeout(Duration::from_secs(15 * 60));
 let table = MemTable::new(SchemaConfig::default(), limits);
 let up = table.register("up", [("job", "api")])?;
 
@@ -42,7 +39,9 @@ while let Some(sealed) = table.next_flush() {
 
 Commits are visible to every snapshot that starts after `commit` returns. Snapshots see each commit completely or not at all, and do not change.
 
-A snapshot returns one `SnapshotTable` per table, with the same `id` as the `SealedTable` it is flushed from. Readers that also query storage can use it to skip tables that are already there, and to let the newer of two samples with the same timestamp win.
+A snapshot returns one `SnapshotTable` per table, with the same `id` as the `SealedTable` it is flushed from. Readers that also query storage can use it to skip tables that are already there, and to let the newer of two samples with the same timestamp win. Ids start over at 0 when the process restarts, so they only identify tables written since then.
+
+Snapshots are meant for occasional reads, not for serving queries regularly. There is no index: building a table copies all of its series and samples, and only one build runs at a time, across all tenants and together with flushes.
 
 ### Limits
 

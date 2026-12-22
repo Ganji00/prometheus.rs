@@ -43,12 +43,8 @@ const NUM_METRICS: usize = 50;
 const COMMIT_SAMPLES: usize = 1 << 20;
 const THREADS: [usize; 3] = [1, 4, 8];
 
-const LIMITS: Limits = Limits {
-    max_sample_bytes: 64 << 20,
-    max_table_samples: 2 << 20,
-    max_series_bytes: 128 << 20,
-    series_idle_timeout: Duration::from_secs(900),
-};
+const LIMITS: Limits =
+    Limits::new(64 << 20, 2 << 20, 128 << 20).with_series_idle_timeout(Duration::from_secs(900));
 
 fn new_table() -> MemTable {
     MemTable::new(SchemaConfig::default(), LIMITS)

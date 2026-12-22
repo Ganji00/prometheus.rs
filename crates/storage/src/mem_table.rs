@@ -40,7 +40,10 @@ const MAX_TABLE_SEGMENTS: usize = i32::MAX as usize / SEGMENT_LEN;
 ///
 /// Work that would exceed a limit fails with an error. The table never blocks or discards committed
 /// samples to make room.
+///
+/// Create it with [`new`](Self::new), so that adding a limit later does not break callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Limits {
     /// Bytes for samples, whether staged in an appender, committed, sealed, or held by a snapshot.
     ///
@@ -63,8 +66,32 @@ pub struct Limits {
     /// evicted.
     ///
     /// Use several times the longest scrape interval. Shorter timeouts only cost more calls to
-    /// [`MemTable::register`]. [`Duration::MAX`] disables eviction.
+    /// [`MemTable::register`]. [`Duration::MAX`], the default, disables eviction.
     pub series_idle_timeout: Duration,
+}
+
+impl Limits {
+    /// Returns limits that never evict series. Use
+    /// [`with_series_idle_timeout`](Self::with_series_idle_timeout) to change that.
+    pub const fn new(
+        max_sample_bytes: usize,
+        max_table_samples: usize,
+        max_series_bytes: usize,
+    ) -> Self {
+        Self {
+            max_sample_bytes,
+            max_table_samples,
+            max_series_bytes,
+            series_idle_timeout: Duration::MAX,
+        }
+    }
+
+    /// Sets [`series_idle_timeout`](Self::series_idle_timeout).
+    #[must_use]
+    pub const fn with_series_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.series_idle_timeout = timeout;
+        self
+    }
 }
 
 /// In-memory table of float samples that is written through [`Appender`]s and read as Arrow batches.
@@ -87,12 +114,8 @@ pub struct Limits {
 ///
 /// # fn store(_: prometheus_schema::BuiltBatch) -> prometheus_storage::Result<()> { Ok(()) }
 /// # fn main() -> prometheus_storage::Result<()> {
-/// let limits = Limits {
-///     max_sample_bytes: 256 << 20,
-///     max_table_samples: 1 << 20,
-///     max_series_bytes: 64 << 20,
-///     series_idle_timeout: Duration::from_secs(15 * 60),
-/// };
+/// let limits = Limits::new(256 << 20, 1 << 20, 64 << 20)
+///     .with_series_idle_timeout(Duration::from_secs(15 * 60));
 /// let table = MemTable::new(SchemaConfig::default(), limits);
 ///
 /// // Register each series once and keep the reference.
@@ -128,6 +151,10 @@ pub struct Limits {
 /// storage second. The other way around, they miss a table that is flushed in between. They may see a
 /// table in both places. [`SnapshotTable::id`](crate::SnapshotTable::id) tells which, so that they can
 /// skip building it.
+///
+/// Snapshots are meant for occasional reads, not for serving queries regularly. There is no index:
+/// building a table copies all of its series and samples, and only one build runs at a time, across all
+/// tenants of a [`Tenants`](crate::Tenants) collection and together with flushes.
 ///
 /// # Sample order
 ///
@@ -1162,6 +1189,20 @@ mod tests {
         commit(&table, &[(up, 1, 1.0)]);
         assert_eq!(flush_all(&table).len(), 1);
         assert!(table.is_unused());
+    }
+
+    #[test]
+    fn limits_never_evict_unless_a_timeout_is_set() {
+        let limits = Limits::new(1, 2, 3);
+        let expected = Limits {
+            max_sample_bytes: 1,
+            max_table_samples: 2,
+            max_series_bytes: 3,
+            series_idle_timeout: Duration::MAX,
+        };
+        assert_eq!(limits, expected);
+        let limits = limits.with_series_idle_timeout(Duration::from_secs(4));
+        assert_eq!(limits.series_idle_timeout, Duration::from_secs(4));
     }
 
     #[test]

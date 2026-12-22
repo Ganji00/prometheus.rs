@@ -58,7 +58,8 @@ impl SealedTable {
     ///
     /// Only compare ids from the same [`MemTable`](crate::MemTable), or from the same tenant of a
     /// [`Tenants`](crate::Tenants) collection, where they keep increasing even if the tenant is removed
-    /// and created again. Ids start over with a new `MemTable` or `Tenants`, so also after a restart.
+    /// and created again. Ids start over at 0 with a new `MemTable` or `Tenants`, so also after a
+    /// restart: they are only unique and ordered until the process restarts.
     pub fn id(&self) -> u64 {
         self.table().id()
     }
@@ -176,8 +177,11 @@ impl SnapshotTable {
     /// Returns the id that [`SealedTable::id`] returns for the same table.
     ///
     /// A table that was not sealed yet has the id it will be sealed with, and may get more samples until
-    /// then. So if storage already has a batch with this id, that batch has all samples of this table,
-    /// and there is no need to build it.
+    /// then. So if storage already has a batch with this id from the same table, written since the
+    /// process started, that batch has all samples of this table, and there is no need to build it.
+    ///
+    /// Ids are only unique and ordered until the process restarts, when they start over at 0. Storage
+    /// that keeps batches across restarts must not compare them with ids from before.
     pub fn id(&self) -> u64 {
         self.table.id()
     }

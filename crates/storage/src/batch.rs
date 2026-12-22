@@ -54,7 +54,6 @@ pub enum MetricName {
 ///
 /// ```
 /// use std::sync::Arc;
-/// use std::time::Duration;
 ///
 /// use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray, TimestampNanosecondArray};
 /// use prometheus_schema::SchemaConfig;
@@ -67,12 +66,7 @@ pub enum MetricName {
 ///     ("cpu", Arc::new(Float64Array::from(vec![0.5, 0.7]))),
 ///     ("memory", Arc::new(Float64Array::from(vec![Some(1e9), None]))),
 /// ])?;
-/// # let limits = Limits {
-/// #     max_sample_bytes: 1 << 20,
-/// #     max_table_samples: 1 << 14,
-/// #     max_series_bytes: 1 << 20,
-/// #     series_idle_timeout: Duration::MAX,
-/// # };
+/// # let limits = Limits::new(1 << 20, 1 << 14, 1 << 20);
 /// let table = MemTable::new(SchemaConfig::default(), limits);
 /// let mut appender = table.appender();
 /// for metric in ["cpu", "memory"] {
