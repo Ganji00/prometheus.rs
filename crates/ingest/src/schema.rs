@@ -113,9 +113,20 @@ pub struct IngestStats {
 }
 
 /// Output of decoding an ingestion payload into a canonical `chunk_hot_variant_v1` Arrow batch.
+///
+/// Decoders push each incoming series entry independently into `ChunkBatchBuilder`. When multiple
+/// entries in the same request resolve to the same canonical label set (for example repeated
+/// series entries or HA replica pairs after stripping [`IngestConfig::replica_labels`]),
+/// [`Self::batch`] can contain multiple rows sharing a `series_id` with overlapping
+/// `[min_ts, max_ts]` ranges and duplicate timestamps. Last-write-wins timestamp deduplication
+/// runs within each entry; cross-entry and cross-request deduplication is left to downstream
+/// storage or compaction layers.
 #[derive(Clone, Debug)]
 pub struct IngestBatch {
     /// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch` in canonical sort order.
+    ///
+    /// May contain multiple rows sharing a `series_id` with overlapping time ranges or duplicate
+    /// timestamps when a request carries repeated entries for the same canonical series.
     pub batch: RecordBatch,
     /// Summary bounds and statistics computed during batch construction.
     pub meta: FileMeta,

@@ -358,7 +358,7 @@ impl Rw2Scratch {
 
         let built = builder.finish()?;
         // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
-        // identical timestamps within a series.
+        // identical timestamps within each pushed TimeSeries entry.
         stats.written_samples = built.meta.sample_count;
         Ok(IngestBatch {
             batch: built.batch,
@@ -496,6 +496,11 @@ fn validate_and_prepare_labels_inner(
 
 /// Reusable Remote Write 2.0 decoder converting HTTP/protobuf payloads directly
 /// into canonical `chunk_hot_variant_v1` Apache Arrow `RecordBatch`es.
+///
+/// Each `TimeSeries` entry in a request is pushed independently without cross-entry grouping, so
+/// repeated entries sharing a canonical label set (including after stripping HA
+/// [`IngestConfig::replica_labels`]) emit separate chunk rows with the same `series_id`. See
+/// [`IngestBatch`] for the downstream deduplication contract.
 pub struct Rw2Decoder {
     config: Rw2Config,
     decompressor: Decompressor,
