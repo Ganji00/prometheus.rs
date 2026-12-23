@@ -18,6 +18,8 @@ use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use jiff::civil::DateTime;
+use jiff::fmt::strtime::BrokenDownTime;
 use promql_engine::series::{self, Series};
 use promql_engine::{Engine, EngineError, InstantResult, SeriesSource};
 
@@ -227,9 +229,47 @@ pub fn parse_time(s: &str) -> Result<i64, String> {
         }
         return Ok(secs as i64 * 1000 + (frac * 1000.0).round() as i64);
     }
-    chrono::DateTime::parse_from_rfc3339(s)
-        .map(|t| t.timestamp_millis())
-        .map_err(|_| invalid())
+    parse_rfc3339(s).ok_or_else(invalid)
+}
+
+fn parse_rfc3339(s: &str) -> Option<i64> {
+    const EPOCH: DateTime = DateTime::constant(1970, 1, 1, 0, 0, 0, 0);
+
+    let (local, offset_secs) = match s.strip_suffix('Z') {
+        Some(local) => (local, 0),
+        None => {
+            let (local, offset) = s.split_at_checked(s.len().checked_sub("+00:00".len())?)?;
+            (local, parse_offset_secs(offset)?)
+        }
+    };
+    // jiff also accepts signed, padded or shorter fields and second 60, Go does not.
+    if !has_full_date_time(local) || local[17..].starts_with("60") {
+        return None;
+    }
+    let local = BrokenDownTime::parse("%Y-%m-%dT%H:%M:%S%.f", local)
+        .ok()?
+        .to_datetime()
+        .ok()?;
+    // `jiff::Timestamp` ends at 9999-12-30T22:00:00Z, so subtract the offset by hand.
+    let local_ms = local.duration_since(EPOCH).as_nanos().div_euclid(1_000_000);
+    Some(i64::try_from(local_ms).ok()? - offset_secs * 1000)
+}
+
+fn parse_offset_secs(s: &str) -> Option<i64> {
+    // jiff accepts offsets up to 25:59, Go stops at hour 24.
+    const LIMIT_SECS: i64 = 25 * 3600;
+
+    let secs = i64::from(BrokenDownTime::parse("%:z", s).ok()?.offset()?.seconds());
+    (secs.abs() < LIMIT_SECS).then_some(secs)
+}
+
+fn has_full_date_time(s: &str) -> bool {
+    const SHAPE: &[u8] = b"0000-00-00T00:00:00";
+    s.len() >= SHAPE.len()
+        && s.bytes().zip(SHAPE).all(|(b, &shape)| match shape {
+            b'0' => b.is_ascii_digit(),
+            separator => b == separator,
+        })
 }
 
 /// The success body for one instant query result evaluated at `at_ms`.
@@ -539,9 +579,59 @@ mod tests {
             parse_time("2023-11-14T23:13:20.5+01:00"),
             Ok(1_700_000_000_500)
         );
+        assert_eq!(
+            parse_time("2023-11-14T22:13:20.123456789-01:30"),
+            Ok(1_700_005_400_123)
+        );
+        assert_eq!(parse_time("1969-12-31T23:59:59.9995Z"), Ok(-1));
+        assert_eq!(parse_time("0000-01-01T00:00:00Z"), Ok(-62_167_219_200_000));
+        assert_eq!(
+            parse_time("9999-12-31T23:59:59.999Z"),
+            Ok(253_402_300_799_999)
+        );
+        assert_eq!(
+            parse_time("2023-11-14T22:13:20+24:00"),
+            Ok(1_699_913_600_000)
+        );
         assert!(parse_time("yesterday").is_err());
         assert!(parse_time("NaN").is_err());
         assert!(parse_time("1e300").is_err());
+    }
+
+    #[test]
+    fn rfc3339_times_go_rejects_fail() {
+        for s in [
+            "2023-11-14",
+            "2023-11-14T22:13Z",
+            "2023-11-14T22:13:20",
+            "2023-11-14T22:13:2Z",
+            "2023-11-14T22:13:20.Z",
+            "2023-11-14t22:13:20Z",
+            "2023-11-14T22:13:20z",
+            "2023-11-14 22:13:20Z",
+            " 2023-11-14T22:13:20Z",
+            "2023-11-14T22:13:20Z ",
+            "+2023-11-14T22:13:20Z",
+            "+023-11-14T22:13:20Z",
+            "2023- 1-14T22:13:20Z",
+            "2023-02-29T00:00:00Z",
+            "2023-11-14T24:00:00Z",
+            "2016-12-31T23:59:60Z",
+            "2023-11-14T22:13:20+01",
+            "2023-11-14T22:13:20+0100",
+            "2023-11-14T22:13:20+01:00:00",
+            "2023-11-14T22:13:20+01:00Z",
+            "Z",
+            "abc",
+            "é01:00",
+            "2023-11-14T22:13:20+25:00",
+            "2023-11-14T22:13:20-25:00",
+            "2023-11-14T22:13:20+01:00[Europe/Warsaw]",
+            "10000-01-01T00:00:00Z",
+            "２023-11-14T22:13:20Z",
+        ] {
+            assert!(parse_time(s).is_err(), "{s:?}");
+        }
     }
 
     #[test]

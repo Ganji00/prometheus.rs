@@ -3100,9 +3100,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "chrono",
  "datafusion",
  "form_urlencoded",
+ "jiff",
  "promql-engine",
  "promql-parser",
  "tokio",

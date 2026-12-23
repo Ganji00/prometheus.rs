@@ -12,9 +12,9 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
-chrono.workspace = true
 datafusion.workspace = true
 form_urlencoded.workspace = true
+jiff.workspace = true
 promql-engine.workspace = true
 promql-parser.workspace = true
 tokio.workspace = true
