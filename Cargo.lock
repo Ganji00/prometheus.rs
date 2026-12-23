@@ -3124,8 +3124,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "prometheus-tsdb"
+name = "prometheus-storage"
 version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
+ "benchfmt",
+ "parquet-variant",
+ "parquet-variant-compute",
+ "prometheus-schema",
+ "thiserror",
+]
 
 [[package]]
 name = "prometheus-vortex"
