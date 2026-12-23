@@ -11,12 +11,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Ingestion configuration, statistics, and canonical `chunk_hot_variant_v1` batch wrappers.
+//! Ingestion configuration and accounting statistics shared across ingestion protocols.
 
 use std::collections::BTreeSet;
 
-use arrow_array::RecordBatch;
-use prometheus_schema::{COL_NAME, FileMeta, SchemaConfig};
+use prometheus_schema::{COL_NAME, SchemaConfig};
 
 use crate::error::IngestError;
 
@@ -110,28 +109,6 @@ pub struct IngestStats {
     pub skipped_histograms: u64,
     /// Number of exemplars skipped (MVP decodes float64 samples).
     pub skipped_exemplars: u64,
-}
-
-/// Output of decoding an ingestion payload into a canonical `chunk_hot_variant_v1` Arrow batch.
-///
-/// Decoders push each incoming series entry independently into `ChunkBatchBuilder`. When multiple
-/// entries in the same request resolve to the same canonical label set (for example repeated
-/// series entries or HA replica pairs after stripping [`IngestConfig::replica_labels`]),
-/// [`Self::batch`] can contain multiple rows sharing a `series_id` with overlapping
-/// `[min_ts, max_ts]` ranges and duplicate timestamps. Last-write-wins timestamp deduplication
-/// runs within each entry; cross-entry and cross-request deduplication is left to downstream
-/// storage or compaction layers.
-#[derive(Clone, Debug)]
-pub struct IngestBatch {
-    /// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch` in canonical sort order.
-    ///
-    /// May contain multiple rows sharing a `series_id` with overlapping time ranges or duplicate
-    /// timestamps when a request carries repeated entries for the same canonical series.
-    pub batch: RecordBatch,
-    /// Summary bounds and statistics computed during batch construction.
-    pub meta: FileMeta,
-    /// Per-request ingestion accounting counters.
-    pub stats: IngestStats,
 }
 
 #[cfg(test)]

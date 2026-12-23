@@ -13,14 +13,14 @@
 
 //! Direct-to-Arrow decoder for Prometheus Remote Write `2.0-rc.7` (`io.prometheus.write.v2.Request`).
 
-use prometheus_schema::{COL_NAME, ChunkBatchBuilder, Sample};
+use prometheus_schema::{COL_NAME, ChunkBatchBuilder, PromBatch, Sample};
 
 use crate::decompress::{
     Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, Decompressor,
     parse_content_encoding, parse_rw2_content_type,
 };
 use crate::error::IngestError;
-use crate::schema::{IngestBatch, IngestConfig, IngestStats};
+use crate::schema::{IngestConfig, IngestStats};
 use crate::wire;
 
 /// HTTP response header reporting written float samples per Remote Write 2.0.
@@ -268,7 +268,7 @@ impl Rw2Scratch {
         ingest: &IngestConfig,
         max_expanded_label_bytes: usize,
         raw: &[u8],
-    ) -> Result<IngestBatch, IngestError> {
+    ) -> Result<(PromBatch, IngestStats), IngestError> {
         self.symbols.prepare();
         self.ts_spans.clear();
         wire::scan_request(raw, &mut self.symbols, &mut self.ts_spans)?;
@@ -361,11 +361,7 @@ impl Rw2Scratch {
         // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
         // identical timestamps within each pushed TimeSeries entry.
         stats.written_samples = built.meta.sample_count;
-        Ok(IngestBatch {
-            batch: built.batch,
-            meta: built.meta,
-            stats,
-        })
+        Ok((built, stats))
     }
 }
 
@@ -509,10 +505,13 @@ fn validate_and_prepare_labels_inner(
 /// and `stateless-st` `Content-Type` modes and `snappy` or `zstd` bodies; RW 1.0
 /// `prometheus.WriteRequest` and optional `gzip` return HTTP 415.
 ///
-/// Each `TimeSeries` entry in a request is pushed independently without cross-entry grouping, so
-/// repeated entries sharing a canonical label set (including after stripping HA
-/// [`IngestConfig::replica_labels`]) emit separate chunk rows with the same `series_id`. See
-/// [`IngestBatch`] for the downstream deduplication contract.
+/// Each `TimeSeries` entry in a request is pushed independently into `ChunkBatchBuilder`. When
+/// multiple entries resolve to the same canonical label set (for example repeated series entries
+/// or HA replica pairs after stripping [`IngestConfig::replica_labels`]), the emitted
+/// [`PromBatch`] can contain multiple rows sharing a `series_id` with overlapping `[min_ts,
+/// max_ts]` ranges and duplicate timestamps. Last-write-wins timestamp deduplication runs within
+/// each entry; cross-entry and cross-request deduplication is left to downstream storage or
+/// compaction layers.
 pub struct Rw2Decoder {
     config: Rw2Config,
     decompressor: Decompressor,
@@ -543,13 +542,13 @@ impl Rw2Decoder {
     }
 
     /// Validates HTTP framing headers, decompresses `body` with size limits, decodes the
-    /// RW 2.0 protobuf message, and emits a canonical [`IngestBatch`].
+    /// RW 2.0 protobuf message, and emits a canonical [`PromBatch`] with [`IngestStats`].
     pub fn decode_http<'a, I>(
         &mut self,
         content_type: &str,
         content_encodings: I,
         body: &[u8],
-    ) -> Result<IngestBatch, IngestError>
+    ) -> Result<(PromBatch, IngestStats), IngestError>
     where
         I: IntoIterator<Item = &'a str>,
     {
@@ -565,7 +564,7 @@ impl Rw2Decoder {
         &mut self,
         encoding: Compression,
         compressed: &[u8],
-    ) -> Result<IngestBatch, IngestError> {
+    ) -> Result<(PromBatch, IngestStats), IngestError> {
         let raw = self.decompressor.decompress(
             encoding,
             compressed,
@@ -585,7 +584,10 @@ impl Rw2Decoder {
     }
 
     /// Decodes an uncompressed protobuf `io.prometheus.write.v2.Request` byte slice.
-    pub fn decode_protobuf(&mut self, protobuf: &[u8]) -> Result<IngestBatch, IngestError> {
+    pub fn decode_protobuf(
+        &mut self,
+        protobuf: &[u8],
+    ) -> Result<(PromBatch, IngestStats), IngestError> {
         if protobuf.len() > self.config.max_decoded_bytes {
             return Err(IngestError::PayloadTooLarge {
                 limit: self.config.max_decoded_bytes,
@@ -861,11 +863,11 @@ mod tests {
             .unwrap();
         let cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
         let mut decoder = Rw2Decoder::new(cfg);
-        let out = decoder
+        let (out, stats) = decoder
             .decode_http(RW2_CONTENT_TYPE, ["snappy"], &compressed)
             .unwrap();
 
-        assert_eq!(out.stats.written_samples, 3);
+        assert_eq!(stats.written_samples, 3);
         assert_eq!(out.batch.num_rows(), 2);
         assert_eq!(out.batch.schema(), hot_variant_schema(ingest_cfg.schema()));
         let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
@@ -1007,9 +1009,9 @@ mod tests {
                 ..Default::default()
             }],
         );
-        let out = decoder.decode_protobuf(&mixed.encode_to_vec()).unwrap();
-        assert_eq!(out.stats.written_samples, 1);
-        assert_eq!(out.stats.skipped_histograms, 1);
+        let (_, stats) = decoder.decode_protobuf(&mixed.encode_to_vec()).unwrap();
+        assert_eq!(stats.written_samples, 1);
+        assert_eq!(stats.skipped_histograms, 1);
 
         // Out-of-bounds metadata refs and invalid exemplar labels_refs are rejected with 400.
         for (bad_ts, needle) in [
@@ -1124,8 +1126,8 @@ mod tests {
         push_len_field(&mut ok_ex_ts, 4, &ex_valid);
         let mut ok_ex_wire = wire_prefix.clone();
         push_len_field(&mut ok_ex_wire, 5, &ok_ex_ts);
-        let out = decoder.decode_protobuf(&ok_ex_wire).unwrap();
-        assert_eq!(out.stats.skipped_exemplars, 1);
+        let (_, stats) = decoder.decode_protobuf(&ok_ex_wire).unwrap();
+        assert_eq!(stats.skipped_exemplars, 1);
 
         // Unpacked exemplar labels_refs with OOB index [3, 99] -> InvalidRequest.
         let mut oob_ex_ts = vec![0x0a, 0x02, 0x01, 0x02, 0x12, 0x00];
@@ -1172,8 +1174,8 @@ mod tests {
             }],
         );
         let mut decoder = Rw2Decoder::default();
-        let out = decoder.decode_protobuf(&req.encode_to_vec()).unwrap();
-        assert_eq!(out.stats.written_samples, 1);
+        let (out, stats) = decoder.decode_protobuf(&req.encode_to_vec()).unwrap();
+        assert_eq!(stats.written_samples, 1);
         assert_eq!(out.meta.sample_count, 1);
         let samples = out.batch.column(5).as_list::<i32>();
         let values = samples
@@ -1246,8 +1248,8 @@ mod tests {
             }],
         };
         let big_pb = big_req.encode_to_vec();
-        let out = decoder.decode_protobuf(&big_pb).unwrap();
-        assert_eq!(out.stats.written_samples, num_samples as u64);
+        let (_, stats) = decoder.decode_protobuf(&big_pb).unwrap();
+        assert_eq!(stats.written_samples, num_samples as u64);
 
         assert!(decoder.scratch.symbols.is_empty());
         assert!(decoder.scratch.symbols.text_capacity() <= MAX_RETAINED_SYMBOL_BYTES);
@@ -1309,9 +1311,9 @@ mod tests {
             req_bytes.extend_from_slice(sym.as_bytes());
         }
 
-        let out = decoder.decode_protobuf(&req_bytes).unwrap();
+        let (out, stats) = decoder.decode_protobuf(&req_bytes).unwrap();
         assert_eq!(out.batch.num_rows(), 1);
-        assert_eq!(out.stats.written_samples, 2);
+        assert_eq!(stats.written_samples, 2);
         let samples = out.batch.column(5).as_list::<i32>();
         let ts_col = samples
             .values()
@@ -1481,7 +1483,7 @@ mod tests {
             ],
         );
         let mut decoder = Rw2Decoder::default();
-        let out = decoder.decode_protobuf(&req.encode_to_vec()).unwrap();
+        let (out, _) = decoder.decode_protobuf(&req.encode_to_vec()).unwrap();
         assert_eq!(out.batch.num_rows(), 2);
 
         let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
@@ -1548,9 +1550,9 @@ mod tests {
         assert_eq!(decoder.config().max_decoded_bytes(), 256);
 
         // Empty protobuf decodes cleanly to an empty batch.
-        let empty = decoder.decode_protobuf(&[]).unwrap();
+        let (empty, empty_stats) = decoder.decode_protobuf(&[]).unwrap();
         assert_eq!(empty.batch.num_rows(), 0);
-        assert_eq!(empty.stats.series, 0);
+        assert_eq!(empty_stats.series, 0);
         assert_eq!(empty.meta.row_count, 0);
         assert_eq!(empty.meta.min_ts, 0);
         assert_eq!(empty.meta.max_ts, 0);
@@ -1565,10 +1567,10 @@ mod tests {
                 ..Default::default()
             }],
         );
-        let hist_out = decoder.decode_protobuf(&hist_only.encode_to_vec()).unwrap();
+        let (hist_out, hist_stats) = decoder.decode_protobuf(&hist_only.encode_to_vec()).unwrap();
         assert_eq!(hist_out.batch.num_rows(), 0);
-        assert_eq!(hist_out.stats.written_samples, 0);
-        assert_eq!(hist_out.stats.skipped_histograms, 1);
+        assert_eq!(hist_stats.written_samples, 0);
+        assert_eq!(hist_stats.skipped_histograms, 1);
 
         let bad_hist_labels = make_req(
             &["", "job", "api"],
@@ -1788,7 +1790,7 @@ mod tests {
             ],
         );
         let pb = valid_req.encode_to_vec();
-        let out = decoder.decode_protobuf(&pb).unwrap();
+        let (out, _) = decoder.decode_protobuf(&pb).unwrap();
         assert_eq!(out.batch.num_rows(), 2);
         let ids = out.batch.column(1).as_primitive::<UInt64Type>();
         assert_eq!(ids.value(0), ids.value(1));
@@ -1826,7 +1828,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        let out1 = decoder.decode_protobuf(&req1.encode_to_vec()).unwrap();
+        let (out1, _) = decoder.decode_protobuf(&req1.encode_to_vec()).unwrap();
         let hot = validate_schema(out1.batch.schema().as_ref()).unwrap();
         assert_eq!(out1.batch.column(0).as_string_view().value(0), "m1");
         assert_eq!(
@@ -1850,7 +1852,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        let out2 = decoder.decode_protobuf(&req2.encode_to_vec()).unwrap();
+        let (out2, _) = decoder.decode_protobuf(&req2.encode_to_vec()).unwrap();
         assert_eq!(out2.batch.column(0).as_string_view().value(0), "m2");
         assert_eq!(
             decode_row_labels(&out2.batch, &hot, 0),
@@ -1914,7 +1916,7 @@ mod tests {
             .with_max_expanded_label_bytes(32 * 1024)
             .unwrap();
         let mut ok_decoder = Rw2Decoder::new(ok_cfg);
-        let ok_decoder_out = ok_decoder.decode_protobuf(&wire).unwrap();
+        let (ok_decoder_out, _) = ok_decoder.decode_protobuf(&wire).unwrap();
         assert_eq!(ok_decoder_out.batch.num_rows(), 16);
     }
 
