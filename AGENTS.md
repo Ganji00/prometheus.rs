@@ -26,6 +26,7 @@ mise run lint
 mise run lint-no-default
 mise run build
 mise run doc
+mise run doc-no-default
 mise run test
 mise run test-no-default
 mise run check-deps

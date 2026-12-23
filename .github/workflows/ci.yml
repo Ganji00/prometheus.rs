@@ -59,8 +59,10 @@ jobs:
       # on.
       - name: Build (all features)
         run: mise run build
-      - name: Check rustdoc
+      - name: Check rustdoc (all features)
         run: mise run doc
+      - name: Check rustdoc (no default features)
+        run: mise run doc-no-default
       - name: Run tests (all features)
         run: mise run test
       - name: Run tests (no default features)

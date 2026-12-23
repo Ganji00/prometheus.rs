@@ -63,12 +63,14 @@ description = "Run benchmarks; extra arguments go to cargo, so -p and --bench ca
 run = "mbx bench --locked --all-features"
 
 [tasks.doc]
-description = "Check workspace rustdoc builds with warnings denied (all features and no default features)"
+description = "Check rustdoc with all features and warnings denied; extra arguments go to cargo"
 env = { RUSTDOCFLAGS = "--deny warnings" }
-run = [
-    "cargo doc --workspace --locked --no-deps --all-features",
-    "cargo doc --workspace --locked --no-deps --no-default-features",
-]
+run = "mbx doc --locked --no-deps --all-features"
+
+[tasks.doc-no-default]
+description = "Check rustdoc without default features and warnings denied; extra arguments go to cargo"
+env = { RUSTDOCFLAGS = "--deny warnings" }
+run = "mbx doc --locked --no-deps --no-default-features"
 
 [tasks.fmt]
 description = "Format the workspace in place"
@@ -90,6 +92,7 @@ run = [
     # plain build is what catches that leak.
     "mise run build",
     "mise run doc",
+    "mise run doc-no-default",
     "mise run test",
     "mise run test-no-default",
     "mise run check-deps",
