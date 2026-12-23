@@ -1,0 +1,29 @@
+[package]
+name = "prometheus-ingest"
+description = "Direct-to-Arrow ingestion decoders for Prometheus Remote Write 2.0 and OTAP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+prometheus-schema.workspace = true
+ruzstd.workspace = true
+snap.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+benchfmt.workspace = true
+parquet-variant.workspace = true
+parquet-variant-compute.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "rw2_decode"
+harness = false
