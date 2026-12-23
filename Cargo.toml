@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/ingest",
     "crates/schema",
-    "crates/tsdb",
+    "crates/storage",
     "crates/vortex",
     "monolith",
 ]
@@ -16,7 +17,7 @@ repository = "https://github.com/prometheus-community/prometheus.rs"
 
 [workspace.dependencies]
 prometheus-schema = { version = "0.1.0", path = "crates/schema" }
-prometheus-tsdb = { version = "0.1.0", path = "crates/tsdb" }
+prometheus-storage = { version = "0.1.0", path = "crates/storage" }
 prometheus-vortex = { version = "0.1.0", path = "crates/vortex" }
 # promql-rs is not on crates.io yet. Both crates must come from the same
 # revision so the `promql_parser` types in `SeriesSource::select` match.
@@ -40,6 +41,10 @@ arrow-select = "60.2.0"
 benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", tag = "v0.1.0" }
 parquet-variant = "60.2.0"
 parquet-variant-compute = "60.2.0"
+ruzstd = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snap = "1"
 thiserror = "2.0"
 # Temporary pin to merged https://github.com/vortex-data/vortex/pull/13606 until released on crates.io,
 # which gates `custom-labels` (libclang/bindgen), `smol`, `url`, and `moka` behind features.

@@ -19,6 +19,7 @@
 //! `histogram` placeholder.
 
 mod builder;
+mod columns;
 mod config;
 mod labels;
 mod meta;
@@ -28,6 +29,7 @@ mod series_id;
 mod stale;
 
 pub use builder::{BuiltBatch, ChunkBatchBuilder, Sample};
+pub use columns::{SeriesBatchBuilder, SortedSeries};
 pub use config::{DEFAULT_HOT_LABELS, SchemaConfig};
 pub use meta::{ColumnBounds, FileMeta};
 pub use schema::{

@@ -31,7 +31,10 @@ use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::file::{VortexWriteOptions, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::session::VortexSession;
 
-use crate::{CompressionPreset, Error, Result, open_vortex_buffer, read_all_batches};
+use crate::{
+    CompressionPreset, Error, Result, open_vortex_buffer, read_all_batches,
+    validate_matching_schema,
+};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -244,23 +247,14 @@ pub async fn merge_disjoint(
 
     let mut all_batches = Vec::with_capacity(shards.len());
     for (idx, (bytes, schema)) in shards.iter().enumerate() {
-        let hot = validate_schema(schema.as_ref())?;
-        if hot != target_hot {
-            return Err(Error::InvalidMerge(format!(
-                "shard {idx} hot labels {hot:?} do not match target {target_hot:?}"
-            )));
-        }
-        if schema.fields() != target_schema.fields() {
-            return Err(Error::InvalidMerge(format!(
-                "shard {idx} Arrow schema fields do not match target schema"
-            )));
-        }
-        if schema.metadata() != target_schema.metadata() {
-            return Err(Error::InvalidMerge(format!(
-                "shard {idx} Arrow schema metadata {:?} does not match target {:?}",
-                schema.metadata(),
-                target_schema.metadata()
-            )));
+        if idx > 0 {
+            validate_matching_schema(
+                target_schema.as_ref(),
+                &target_hot,
+                schema.as_ref(),
+                "shard",
+                idx,
+            )?;
         }
         let file = open_vortex_buffer(session, bytes.clone())?;
         all_batches.extend(read_all_batches(&file, schema).await?);

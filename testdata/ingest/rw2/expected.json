@@ -1,0 +1,72 @@
+{
+  "prometheus_module": "github.com/prometheus/prometheus@v0.317.0",
+  "written_samples": 6,
+  "skipped_histograms": 1,
+  "skipped_exemplars": 1,
+  "rows": [
+    {
+      "name": "http_requests_total",
+      "timestamp_ms": 1700000000000,
+      "value_bits": 4631178160564600832,
+      "stale_nan": false,
+      "labels": {
+        "job": "api",
+        "method": "GET",
+        "status": "200"
+      }
+    },
+    {
+      "name": "http_requests_total",
+      "timestamp_ms": 1700000015000,
+      "value_bits": 4632233691727265792,
+      "stale_nan": false,
+      "labels": {
+        "job": "api",
+        "method": "GET",
+        "status": "200"
+      }
+    },
+    {
+      "name": "http_requests_total",
+      "timestamp_ms": 1700000030000,
+      "value_bits": 9218868437227405314,
+      "stale_nan": true,
+      "labels": {
+        "job": "api",
+        "method": "GET",
+        "status": "200"
+      }
+    },
+    {
+      "name": "http_requests_total",
+      "timestamp_ms": 1700000000000,
+      "value_bits": 4631178160564600832,
+      "stale_nan": false,
+      "labels": {
+        "job": "api",
+        "method": "GET",
+        "status": "200"
+      }
+    },
+    {
+      "name": "http.server.duration.seconds",
+      "timestamp_ms": 1700000005000,
+      "value_bits": 13817043656772681728,
+      "stale_nan": false,
+      "labels": {
+        "env": "prod",
+        "service.name": "checkout-π"
+      }
+    },
+    {
+      "name": "http.server.duration.seconds",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4614256656552045848,
+      "stale_nan": false,
+      "labels": {
+        "env": "prod",
+        "service.name": "checkout-π"
+      }
+    }
+  ]
+}

@@ -18,10 +18,11 @@ use std::sync::Arc;
 
 use arrow_array::builder::StringViewBuilder;
 use arrow_array::{
-    ArrayRef, Float64Array, ListArray, NullArray, RecordBatch, StructArray,
+    ArrayRef, Float64Array, ListArray, NullArray, RecordBatch, StringViewArray, StructArray,
     TimestampMillisecondArray, UInt64Array,
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+use arrow_schema::SchemaRef;
 
 use crate::labels::build_labels_column;
 use crate::pending_labels::{LabelSet, PendingLabels, sort_keep_last};
@@ -59,6 +60,16 @@ pub struct BuiltBatch {
     pub batch: RecordBatch,
     /// Summary bounds and statistics computed during batch construction (`size_bytes == 0`).
     pub meta: FileMeta,
+}
+
+/// Returns an error if a batch cannot hold this many samples.
+pub(crate) fn check_num_samples(num_samples: usize) -> Result<()> {
+    if i32::try_from(num_samples).is_err() {
+        return Err(Error::InvalidData(
+            "total samples in a single batch exceed i32::MAX".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// A pushed series. Its name and labels are in [`PendingLabels`] under the same index.
@@ -169,11 +180,7 @@ impl ChunkBatchBuilder {
         let meta = self.file_meta();
         let num_rows = self.chunks.len();
         let num_samples: usize = self.chunks.iter().map(|c| c.samples.len()).sum();
-        if i32::try_from(num_samples).is_err() {
-            return Err(Error::InvalidData(
-                "total samples in a single batch exceed i32::MAX".to_owned(),
-            ));
-        }
+        check_num_samples(num_samples)?;
 
         let mut names = StringViewBuilder::with_capacity(num_rows);
         let mut series_ids = Vec::with_capacity(num_rows);
@@ -201,88 +208,144 @@ impl ChunkBatchBuilder {
         // The samples are copied, so free them before building the labels.
         drop(self.series);
 
-        let schema = hot_variant_schema(&self.config);
-        let labels = build_labels_column(schema.field_with_name(COL_LABELS)?, &labels)?;
-        let samples = StructArray::try_new(
-            sample_struct_fields(),
-            vec![
-                Arc::new(TimestampMillisecondArray::from(sample_ts)) as ArrayRef,
-                Arc::new(Float64Array::from(sample_values)) as ArrayRef,
-            ],
-            None,
-        )?;
-        let samples = ListArray::try_new(
-            Arc::new(sample_item_field()),
-            OffsetBuffer::new(ScalarBuffer::from(offsets)),
-            Arc::new(samples),
-            None,
-        )?;
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(names.finish()),
-                Arc::new(UInt64Array::from(series_ids)),
-                Arc::new(TimestampMillisecondArray::from(min_ts)),
-                Arc::new(TimestampMillisecondArray::from(max_ts)),
-                labels,
-                Arc::new(samples),
-                Arc::new(NullArray::new(num_rows)),
-            ],
-        )?;
+        let columns = BatchColumns {
+            names: names.finish(),
+            series_ids,
+            min_ts,
+            max_ts,
+            labels,
+            offsets,
+            sample_ts,
+            sample_values,
+        };
+        let batch = columns.into_batch(hot_variant_schema(&self.config))?;
         Ok(BuiltBatch { batch, meta })
     }
 
     /// Summarizes all chunks, which must already be sorted.
     fn file_meta(&self) -> FileMeta {
-        let mut min_ts = i64::MAX;
-        let mut max_ts = i64::MIN;
+        let mut time_range = None;
         let mut sample_count = 0;
         for series in &self.series {
             // `push_series` rejects series without samples.
-            min_ts = min_ts.min(series.samples[0].timestamp_ms);
-            max_ts = max_ts.max(series.samples[series.samples.len() - 1].timestamp_ms);
-            sample_count += series.samples.len() as u64;
+            let min_ts = series.samples[0].timestamp_ms;
+            let max_ts = series.samples[series.samples.len() - 1].timestamp_ms;
+            time_range = Some(extend_time_range(time_range, min_ts, max_ts));
+            sample_count += series.samples.len();
         }
-
-        let hot_labels = self.config.hot_labels();
-        let mut metric_names: Vec<String> = Vec::new();
-        // Aligned with `hot_labels`; `None` when no row has the label.
-        let mut hot_bounds: Vec<Option<ColumnBounds>> = vec![None; hot_labels.len()];
-        for chunk in &self.chunks {
-            // Chunks are sorted by name, so equal names are adjacent.
-            let name = self.labels.name(chunk.series);
-            if metric_names.last().is_none_or(|last| last != name) {
-                metric_names.push(name.to_owned());
-            }
-        }
-        for series in 0..self.series.len() {
-            let hot_values = self.labels.labels(series).hot_values();
-            for (bounds, value) in hot_bounds.iter_mut().zip(hot_values) {
-                match (bounds, value) {
-                    (_, None) => {}
-                    (Some(bounds), Some(value)) => bounds.observe(value),
-                    (bounds @ None, Some(value)) => *bounds = Some(ColumnBounds::single(value)),
-                }
-            }
-        }
-
-        let is_empty = self.series.is_empty();
-        FileMeta {
-            min_ts: if is_empty { 0 } else { min_ts },
-            max_ts: if is_empty { 0 } else { max_ts },
-            row_count: self.chunks.len() as u64,
+        file_meta(
+            &self.config,
+            &self.labels,
+            self.chunks.iter().map(|chunk| chunk.series),
+            self.chunks.len(),
             sample_count,
-            size_bytes: 0,
-            metric_names,
-            hot_label_bounds: hot_labels
-                .iter()
-                .zip(hot_bounds)
-                .filter_map(|(label, bounds)| Some((label.clone(), bounds?)))
-                .collect(),
-            schema_version: SCHEMA_VERSION.to_owned(),
-            layout: LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
-            hot_labels: hot_labels.to_vec(),
+            time_range,
+        )
+    }
+}
+
+/// Widens `range` to include `min_ts` and `max_ts`.
+pub(crate) fn extend_time_range(range: Option<(i64, i64)>, min_ts: i64, max_ts: i64) -> (i64, i64) {
+    range.map_or((min_ts, max_ts), |(min, max)| {
+        (min.min(min_ts), max.max(max_ts))
+    })
+}
+
+/// Summarizes sorted rows. `sorted_series` yields the series of each row and may skip repetitions.
+pub(crate) fn file_meta(
+    config: &SchemaConfig,
+    labels: &PendingLabels,
+    sorted_series: impl Iterator<Item = usize>,
+    row_count: usize,
+    sample_count: usize,
+    time_range: Option<(i64, i64)>,
+) -> FileMeta {
+    let hot_labels = config.hot_labels();
+    let mut metric_names: Vec<String> = Vec::new();
+    for series in sorted_series {
+        // Rows are sorted by name, so equal names are adjacent.
+        let name = labels.name(series);
+        if metric_names.last().is_none_or(|last| last != name) {
+            metric_names.push(name.to_owned());
         }
+    }
+    // Aligned with `hot_labels`; `None` when no row has the label.
+    let mut hot_bounds: Vec<Option<ColumnBounds>> = vec![None; hot_labels.len()];
+    for series in 0..labels.len() {
+        let hot_values = labels.labels(series).hot_values();
+        for (bounds, value) in hot_bounds.iter_mut().zip(hot_values) {
+            match (bounds, value) {
+                (_, None) => {}
+                (Some(bounds), Some(value)) => bounds.observe(value),
+                (bounds @ None, Some(value)) => *bounds = Some(ColumnBounds::single(value)),
+            }
+        }
+    }
+
+    let (min_ts, max_ts) = time_range.unwrap_or_default();
+    FileMeta {
+        min_ts,
+        max_ts,
+        row_count: row_count as u64,
+        sample_count: sample_count as u64,
+        size_bytes: 0,
+        metric_names,
+        hot_label_bounds: hot_labels
+            .iter()
+            .zip(hot_bounds)
+            .filter_map(|(label, bounds)| Some((label.clone(), bounds?)))
+            .collect(),
+        schema_version: SCHEMA_VERSION.to_owned(),
+        layout: LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
+        hot_labels: hot_labels.to_vec(),
+    }
+}
+
+/// Columns of a batch, with one entry per row unless noted otherwise.
+#[derive(Debug)]
+pub(crate) struct BatchColumns<'a> {
+    pub(crate) names: StringViewArray,
+    pub(crate) series_ids: Vec<u64>,
+    pub(crate) min_ts: Vec<i64>,
+    pub(crate) max_ts: Vec<i64>,
+    pub(crate) labels: Vec<LabelSet<'a>>,
+    /// Start of each row in the sample columns, followed by their length.
+    pub(crate) offsets: Vec<i32>,
+    pub(crate) sample_ts: Vec<i64>,
+    pub(crate) sample_values: Vec<f64>,
+}
+
+impl BatchColumns<'_> {
+    /// Wraps the columns in a batch without copying samples.
+    pub(crate) fn into_batch(self, schema: SchemaRef) -> Result<RecordBatch> {
+        let labels = build_labels_column(schema.field_with_name(COL_LABELS)?, &self.labels)?;
+        let samples = StructArray::try_new(
+            sample_struct_fields(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(self.sample_ts)) as ArrayRef,
+                Arc::new(Float64Array::from(self.sample_values)) as ArrayRef,
+            ],
+            None,
+        )?;
+        let samples = ListArray::try_new(
+            Arc::new(sample_item_field()),
+            OffsetBuffer::new(ScalarBuffer::from(self.offsets)),
+            Arc::new(samples),
+            None,
+        )?;
+        let num_rows = self.labels.len();
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(self.names),
+                Arc::new(UInt64Array::from(self.series_ids)),
+                Arc::new(TimestampMillisecondArray::from(self.min_ts)),
+                Arc::new(TimestampMillisecondArray::from(self.max_ts)),
+                labels,
+                Arc::new(samples),
+                Arc::new(NullArray::new(num_rows)),
+            ],
+        )?)
     }
 }
 

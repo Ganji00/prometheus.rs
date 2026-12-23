@@ -11,7 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Benchmarks for `ChunkBatchBuilder`, from raw label and sample slices to a finished batch.
+//! Benchmarks for `ChunkBatchBuilder` and `SeriesBatchBuilder`, from raw label and sample slices to a
+//! finished batch.
 //!
 //! Recommended CLI invocation:
 //! ```sh
@@ -21,7 +22,7 @@
 use std::hint::black_box;
 
 use benchfmt::{CountingAlloc, Suite};
-use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
+use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig, SeriesBatchBuilder};
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc::new();
@@ -136,6 +137,34 @@ fn main() {
                 }
             });
         }
+
+        // Includes filling the sample columns.
+        suite = suite.bench(
+            format!("SeriesBatchBuilder/case={case}/op=build"),
+            move |b| {
+                b.report_allocs();
+                b.set_bytes(bytes);
+                b.reset_timer();
+                while b.keep_running() {
+                    let mut builder = SeriesBatchBuilder::new(config.clone());
+                    for s in series {
+                        let labels = s.labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+                        builder.push(&s.name, labels).expect("push series");
+                    }
+                    let sorted = builder.sort().expect("sort series");
+                    let lengths = vec![samples.len(); series.len()];
+                    let total = samples.len() * series.len();
+                    let mut timestamps = Vec::with_capacity(total);
+                    let mut values = Vec::with_capacity(total);
+                    for _ in sorted.order() {
+                        timestamps.extend(samples.iter().map(|s| s.timestamp_ms));
+                        values.extend(samples.iter().map(|s| s.value));
+                    }
+                    let built = sorted.build(&lengths, timestamps, values);
+                    black_box(built.expect("build batch"));
+                }
+            },
+        );
     }
 
     suite.run();

@@ -15,6 +15,8 @@
 //!
 //! Rows can only be written once every series is known, because they are sorted first.
 
+use std::collections::HashMap;
+
 use crate::COL_NAME;
 
 /// Metric names and label sets of pending series, with all text in one buffer.
@@ -131,6 +133,38 @@ impl PendingLabels {
         self.series.len() - 1
     }
 
+    /// Returns the number of series.
+    pub(crate) fn len(&self) -> usize {
+        self.series.len()
+    }
+
+    /// Returns all series sorted by name, then by hot label values, then by `series_ids`.
+    pub(crate) fn sort(&self, series_ids: &[u64]) -> Vec<usize> {
+        // Names and hot values repeat a lot and often share long prefixes. Replace them by their rank
+        // first, so that sorting the series only compares integers.
+        let num_hot = self.hot.len().checked_div(self.len()).unwrap_or(0);
+        let width = 1 + num_hot;
+        let mut keys = vec![0u32; self.len() * width];
+        rank(
+            (0..self.len()).map(|s| Some(self.name(s))),
+            &mut keys,
+            width,
+            0,
+        );
+        for i in 0..num_hot {
+            let values = (0..self.len()).map(|s| self.labels(s).hot_value(i));
+            rank(values, &mut keys, width, 1 + i);
+        }
+        let key = |series: usize| &keys[series * width..][..width];
+        let mut order: Vec<usize> = (0..self.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            key(a)
+                .cmp(key(b))
+                .then_with(|| series_ids[a].cmp(&series_ids[b]))
+        });
+        order
+    }
+
     /// Returns the metric name of `series`.
     pub(crate) fn name(&self, series: usize) -> &str {
         let (start, end) = self.series[series].name;
@@ -202,6 +236,40 @@ impl<'a> LabelSet<'a> {
     /// Returns `true` if every label is hot.
     pub(crate) fn all_hot(&self) -> bool {
         self.hot.iter().flatten().count() == self.labels.len()
+    }
+}
+
+/// Writes the rank of each value among all distinct ones to column `column` of `keys`, which has `width`
+/// columns.
+fn rank<'a>(
+    values: impl Iterator<Item = Option<&'a str>>,
+    keys: &mut [u32],
+    width: usize,
+    column: usize,
+) {
+    let mut ids: HashMap<Option<&str>, u32> = HashMap::new();
+    let mut distinct = Vec::new();
+    let mut previous = None;
+    for (key, value) in keys.chunks_exact_mut(width).zip(values) {
+        // Neighbours often have the same value, so skip hashing then.
+        let id = match previous {
+            Some((previous, id)) if previous == value => id,
+            _ => *ids.entry(value).or_insert_with(|| {
+                distinct.push(value);
+                distinct.len() as u32 - 1
+            }),
+        };
+        previous = Some((value, id));
+        key[column] = id;
+    }
+    let mut sorted: Vec<usize> = (0..distinct.len()).collect();
+    sorted.sort_unstable_by_key(|&id| distinct[id]);
+    let mut ranks = vec![0; distinct.len()];
+    for (rank, id) in (0..).zip(sorted) {
+        ranks[id] = rank;
+    }
+    for key in keys.chunks_exact_mut(width) {
+        key[column] = ranks[key[column] as usize];
     }
 }
 

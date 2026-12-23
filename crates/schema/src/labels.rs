@@ -22,11 +22,8 @@ use std::sync::Arc;
 use arrow_array::builder::{StringViewBuilder, make_view};
 use arrow_array::{ArrayRef, BinaryViewArray, StructArray};
 use arrow_buffer::{Buffer, NullBuffer, NullBufferBuilder, ScalarBuffer};
-use arrow_schema::{ArrowError, DataType, Field, Fields};
-use parquet_variant::{
-    ObjectBuilder, ParentState, ReadOnlyMetadataBuilder, ValueBuilder, VariantMetadata,
-    WritableMetadataBuilder,
-};
+use arrow_schema::{DataType, Field, Fields};
+use parquet_variant::WritableMetadataBuilder;
 
 use crate::pending_labels::LabelSet;
 use crate::{Error, Result};
@@ -42,7 +39,7 @@ pub(crate) fn build_labels_column(field: &Field, rows: &[LabelSet<'_>]) -> Resul
     let metadata = MetadataColumn::build(rows)?;
     let mut columns = vec![
         Arc::new(metadata.to_array()?) as ArrayRef,
-        Arc::new(build_residual_values(&metadata, rows)?) as ArrayRef,
+        Arc::new(build_residual_values(rows)?) as ArrayRef,
     ];
     if let Some((_, typed_field)) = fields.find("typed_value") {
         let DataType::Struct(hot_fields) = typed_field.data_type() else {
@@ -156,41 +153,27 @@ fn check_view_buffer_len(what: &str, len: usize) -> Result<()> {
 /// Encodes labels that are not shredded as one Variant object per row.
 ///
 /// When shredding, rows without such labels are null.
-fn build_residual_values(
-    metadata: &MetadataColumn,
-    rows: &[LabelSet<'_>],
-) -> Result<BinaryViewArray> {
-    let dicts = metadata
-        .dicts()
-        .map(|(_, bytes)| VariantMetadata::try_new(bytes))
-        .collect::<std::result::Result<Vec<_>, ArrowError>>()?;
-
-    // `VariantValueArrayBuilder` panics when its buffer outgrows the view offsets and does not expose
-    // the buffer length, so track the row boundaries here and return an error instead.
-    let mut values = ValueBuilder::new();
+fn build_residual_values(rows: &[LabelSet<'_>]) -> Result<BinaryViewArray> {
+    let mut values = Vec::new();
     let mut ends = Vec::with_capacity(rows.len());
     let mut nulls = NullBufferBuilder::new(rows.len());
-    for (row, &dict) in rows.iter().zip(&metadata.row_dicts) {
+    let mut fields = Vec::new();
+    for row in rows {
         if row.is_shredded() && row.all_hot() {
-            ends.push(values.offset());
             nulls.append_null();
-            continue;
+        } else {
+            // Field IDs are positions in the dictionary, which holds exactly this row's label names
+            // in order.
+            fields.clear();
+            fields.extend(row.residual());
+            append_object(&mut values, &fields)?;
+            check_view_buffer_len("labels that are not shredded", values.len())?;
+            nulls.append_non_null();
         }
-        let dict = &dicts[dict];
-        let mut names = ReadOnlyMetadataBuilder::new(dict);
-        let mut object = ObjectBuilder::new(ParentState::variant(&mut values, &mut names), false);
-        // The dictionary holds exactly this row's label names in order. Passing its own strings
-        // lets the builder resolve field IDs without hashing.
-        for (i, value) in row.residual() {
-            object.try_insert(&dict[i], value)?;
-        }
-        object.finish();
-        check_view_buffer_len("labels that are not shredded", values.offset())?;
-        ends.push(values.offset());
-        nulls.append_non_null();
+        ends.push(values.len());
     }
 
-    let bytes = Buffer::from_vec(values.into_inner());
+    let bytes = Buffer::from_vec(values);
     let mut start = 0;
     let views: ScalarBuffer<u128> = ends
         .into_iter()
@@ -200,6 +183,69 @@ fn build_residual_values(
         })
         .collect();
     binary_view_array(views, bytes, nulls.finish())
+}
+
+/// Appends a Variant object with string values, given as `(field ID, value)` sorted by field name.
+///
+/// This writes the [Variant binary encoding] directly, because `ObjectBuilder` allocates a hash map for
+/// every object.
+///
+/// [Variant binary encoding]: https://github.com/apache/parquet-format/blob/master/VariantEncoding.md
+fn append_object(dst: &mut Vec<u8>, fields: &[(usize, &str)]) -> Result<()> {
+    const BASIC_TYPE_SHORT_STRING: u8 = 1;
+    const BASIC_TYPE_OBJECT: u8 = 2;
+    /// Basic type 0 (primitive) with type ID 16 (string).
+    const STRING_HEADER: u8 = 16 << 2;
+    const MAX_SHORT_STRING_LEN: usize = 63;
+
+    let encoded_len = |value: &str| match value.len() {
+        len @ 0..=MAX_SHORT_STRING_LEN => 1 + len,
+        len => 1 + 4 + len,
+    };
+    let data_len = fields.iter().map(|(_, value)| encoded_len(value)).sum();
+    // Bounds all numbers below to 32 bits.
+    check_view_buffer_len("labels that are not shredded", data_len)?;
+
+    let id_width = byte_width(fields.last().map_or(0, |&(id, _)| id));
+    let offset_width = byte_width(data_len);
+    let is_large = fields.len() > usize::from(u8::MAX);
+    let header = u8::from(is_large) << 4 | (id_width as u8 - 1) << 2 | (offset_width as u8 - 1);
+    dst.push(header << 2 | BASIC_TYPE_OBJECT);
+    append_uint(dst, fields.len(), if is_large { 4 } else { 1 });
+    for &(id, _) in fields {
+        append_uint(dst, id, id_width);
+    }
+    let mut offset = 0;
+    for (_, value) in fields {
+        append_uint(dst, offset, offset_width);
+        offset += encoded_len(value);
+    }
+    append_uint(dst, offset, offset_width);
+    for (_, value) in fields {
+        if value.len() <= MAX_SHORT_STRING_LEN {
+            dst.push((value.len() as u8) << 2 | BASIC_TYPE_SHORT_STRING);
+        } else {
+            dst.push(STRING_HEADER);
+            append_uint(dst, value.len(), 4);
+        }
+        dst.extend_from_slice(value.as_bytes());
+    }
+    Ok(())
+}
+
+/// Returns how many bytes are needed for `value`, which must fit in 32 bits.
+fn byte_width(value: usize) -> usize {
+    match value {
+        0..=0xff => 1,
+        0x100..=0xffff => 2,
+        0x1_0000..=0xff_ffff => 3,
+        _ => 4,
+    }
+}
+
+/// Appends the lowest `width` bytes of `value` in little-endian order.
+fn append_uint(dst: &mut Vec<u8>, value: usize, width: usize) {
+    dst.extend_from_slice(&value.to_le_bytes()[..width]);
 }
 
 /// Builds `typed_value`: one `{value, typed_value}` struct per hot label.
@@ -287,6 +333,7 @@ mod tests {
     #[test]
     fn matches_encode_then_shred() {
         let long = "v".repeat(300);
+        let longer = "v".repeat(1 << 16);
         let many: Labels = (0..300)
             .map(|i| (format!("label_{i:03}"), format!("value-{i}")))
             .collect();
@@ -299,6 +346,8 @@ mod tests {
             labels(&[("a", "sorts-before-hot"), ("job", &long), ("z", &long)]),
             // Same names as the first row, but not adjacent to it.
             labels(&[("handler", "ü"), ("job", "api"), ("pod", "p-3")]),
+            labels(&[("a", &long[..63]), ("b", &long[..64]), ("c", &long[..255])]),
+            labels(&[("a", &longer), ("b", "x"), ("job", "api")]),
             many,
         ];
         for hot in [&["pod", "job"][..], &["absent"], &[]] {
