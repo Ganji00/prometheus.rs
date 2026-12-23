@@ -28,7 +28,7 @@ mod schema;
 mod series_id;
 mod stale;
 
-pub use builder::{BuiltBatch, ChunkBatchBuilder, Sample};
+pub use builder::{ChunkBatchBuilder, PromBatch, Sample};
 pub use columns::{SeriesBatchBuilder, SortedSeries};
 pub use config::{DEFAULT_HOT_LABELS, SchemaConfig};
 pub use meta::{ColumnBounds, FileMeta};

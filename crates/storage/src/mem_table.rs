@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
-use prometheus_schema::{BuiltBatch, Sample, SchemaConfig, SeriesBatchBuilder};
+use prometheus_schema::{PromBatch, Sample, SchemaConfig, SeriesBatchBuilder};
 
 use crate::batch::BatchLayout;
 use crate::budget::Budget;
@@ -113,7 +113,7 @@ impl Limits {
 /// use prometheus_schema::{Sample, SchemaConfig};
 /// use prometheus_storage::{Limits, MemTable};
 ///
-/// # fn store(_: prometheus_schema::BuiltBatch) -> prometheus_storage::Result<()> { Ok(()) }
+/// # fn store(_: prometheus_schema::PromBatch) -> prometheus_storage::Result<()> { Ok(()) }
 /// # fn main() -> prometheus_storage::Result<()> {
 /// let limits = Limits::new(256 << 20, 1 << 20, 64 << 20)
 ///     .with_series_idle_timeout(Duration::from_secs(15 * 60));
@@ -426,7 +426,7 @@ impl Inner {
         }
     }
 
-    pub(crate) fn build(&self, table: &Table) -> Result<BuiltBatch> {
+    pub(crate) fn build(&self, table: &Table) -> Result<PromBatch> {
         let _build = self.build.lock().unwrap_or_else(PoisonError::into_inner);
         let num_slots = self.registry().num_slots();
         let counts = SeriesCounts::new(table, num_slots);
@@ -728,7 +728,7 @@ mod tests {
     }
 
     /// Returns `(metric name, samples)` of each row.
-    fn rows(built: &BuiltBatch) -> Vec<Row> {
+    fn rows(built: &PromBatch) -> Vec<Row> {
         let names = built.batch.column_by_name("__name__").unwrap();
         let samples = built.batch.column_by_name("samples").unwrap();
         let names = names.as_string_view();
@@ -1385,7 +1385,7 @@ mod tests {
             assert!(table.sample_bytes() <= limits.max_sample_bytes);
             assert!(table.series_bytes() <= limits.max_series_bytes);
         };
-        let count = |built: Result<BuiltBatch>| {
+        let count = |built: Result<PromBatch>| {
             let count = built.unwrap().meta.sample_count;
             assert_eq!(count % BATCH as u64, 0, "a commit was split");
             count

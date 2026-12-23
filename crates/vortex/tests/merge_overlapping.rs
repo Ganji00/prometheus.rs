@@ -163,7 +163,7 @@ fn decode_rows(batch: &RecordBatch) -> Vec<DecodedRow> {
 
 type SeriesInput<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [(i64, f64)]);
 
-fn build_batch(cfg: &SchemaConfig, series: &[SeriesInput<'_>]) -> prometheus_schema::BuiltBatch {
+fn build_batch(cfg: &SchemaConfig, series: &[SeriesInput<'_>]) -> prometheus_schema::PromBatch {
     let mut b = ChunkBatchBuilder::new(cfg.clone());
     for &(name, labels, samples) in series {
         b.push_series(

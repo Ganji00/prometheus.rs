@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 use prometheus_schema::{
-    BuiltBatch, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS, META_LAYOUT,
-    META_SCHEMA_VERSION, SCHEMA_VERSION, validate_schema,
+    FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS, META_LAYOUT, META_SCHEMA_VERSION,
+    PromBatch, SCHEMA_VERSION, validate_schema,
 };
 use vortex::array::ArrayRef as VxArrayRef;
 use vortex::arrow::ArrowSessionExt;
@@ -97,10 +97,10 @@ pub async fn write_batch_bytes(
     Ok(buf.freeze())
 }
 
-/// Encodes a [`BuiltBatch`] into `.vortex` bytes and populates [`FileMeta::size_bytes`].
+/// Encodes a [`PromBatch`] into `.vortex` bytes and populates [`FileMeta::size_bytes`].
 pub async fn write_vortex_bytes(
     session: &VortexSession,
-    built: &BuiltBatch,
+    built: &PromBatch,
     preset: CompressionPreset,
 ) -> Result<(ByteBuffer, FileMeta)> {
     let bytes = write_batch_bytes(session, &built.batch, preset).await?;
@@ -132,7 +132,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Atomically writes a [`BuiltBatch`] to a local `.vortex` file via an exclusively created sibling
+/// Atomically writes a [`PromBatch`] to a local `.vortex` file via an exclusively created sibling
 /// temporary file, `fsync`, and rename, returning the finalized [`FileMeta`] with `size_bytes` set.
 ///
 /// The parent directory of `path` must already exist (and on Unix must be readable so it can be
@@ -142,7 +142,7 @@ impl Drop for TempFileGuard {
 pub async fn write_vortex_file(
     session: &VortexSession,
     path: impl AsRef<Path>,
-    built: &BuiltBatch,
+    built: &PromBatch,
     preset: CompressionPreset,
 ) -> Result<FileMeta> {
     let path = path.as_ref();

@@ -18,7 +18,7 @@ use arrow_array::builder::StringViewBuilder;
 use crate::builder::{BatchColumns, check_num_samples, extend_time_range, file_meta};
 use crate::pending_labels::{PendingLabels, sort_keep_last};
 use crate::series_id::hash_sorted_labels;
-use crate::{BuiltBatch, Error, Result, SchemaConfig, hot_variant_schema};
+use crate::{Error, PromBatch, Result, SchemaConfig, hot_variant_schema};
 
 /// Builds a `chunk_hot_variant_v1` batch from whole sample columns, which become part of the batch
 /// without being copied.
@@ -139,7 +139,7 @@ impl SortedSeries {
         lengths: &[usize],
         mut timestamps_ms: Vec<i64>,
         mut values: Vec<f64>,
-    ) -> Result<BuiltBatch> {
+    ) -> Result<PromBatch> {
         self.check_lengths(lengths, timestamps_ms.len(), values.len())?;
         check_num_samples(values.len())?;
 
@@ -211,7 +211,7 @@ impl SortedSeries {
             sample_values: values,
         };
         let batch = columns.into_batch(hot_variant_schema(&self.config))?;
-        Ok(BuiltBatch { batch, meta })
+        Ok(PromBatch { batch, meta })
     }
 
     fn check_lengths(&self, lengths: &[usize], timestamps: usize, values: usize) -> Result<()> {

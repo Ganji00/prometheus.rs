@@ -23,7 +23,8 @@ use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use prometheus_ingest::{
     Compression, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS, HEADER_WRITTEN_SAMPLES,
-    IngestConfig, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
+    IngestConfig, IngestStats, PromBatch, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder,
+    Rw2ResponseHeaders,
 };
 use prometheus_schema::{
     ColumnBounds, LAYOUT_CHUNK_HOT_VARIANT_V1, SCHEMA_VERSION, hot_variant_schema, is_stale_nan,
@@ -63,16 +64,17 @@ struct FlattenedRow {
 }
 
 fn assert_matches_expected(
-    out: &prometheus_ingest::IngestBatch,
+    out: &PromBatch,
+    stats: IngestStats,
     expected: &ExpectedFixture,
     cfg: &IngestConfig,
 ) {
-    assert_eq!(out.stats.series, 4);
-    assert_eq!(out.stats.written_samples, expected.written_samples);
-    assert_eq!(out.stats.skipped_histograms, expected.skipped_histograms);
-    assert_eq!(out.stats.skipped_exemplars, expected.skipped_exemplars);
+    assert_eq!(stats.series, 4);
+    assert_eq!(stats.written_samples, expected.written_samples);
+    assert_eq!(stats.skipped_histograms, expected.skipped_histograms);
+    assert_eq!(stats.skipped_exemplars, expected.skipped_exemplars);
 
-    let headers = Rw2ResponseHeaders::from(out.stats);
+    let headers = Rw2ResponseHeaders::from(stats);
     assert_eq!(
         headers.header_pairs(),
         [
@@ -242,19 +244,19 @@ fn decodes_go_rw2_fixtures_snappy_and_zstd() {
     let cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
     let mut decoder = Rw2Decoder::new(cfg);
 
-    let snappy_out = decoder
+    let (snappy_out, snappy_stats) = decoder
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &snappy_bytes)
         .unwrap();
-    assert_matches_expected(&snappy_out, &expected, &ingest_cfg);
+    assert_matches_expected(&snappy_out, snappy_stats, &expected, &ingest_cfg);
 
     // Reuse the same decoder instance for zstd and raw protobuf to verify clean buffer resets.
-    let zstd_out = decoder
+    let (zstd_out, zstd_stats) = decoder
         .decode_http(RW2_CONTENT_TYPE, ["zstd"], &zstd_bytes)
         .unwrap();
-    assert_matches_expected(&zstd_out, &expected, &ingest_cfg);
+    assert_matches_expected(&zstd_out, zstd_stats, &expected, &ingest_cfg);
 
-    let raw_out = decoder.decode_protobuf(&raw_pb).unwrap();
-    assert_matches_expected(&raw_out, &expected, &ingest_cfg);
+    let (raw_out, raw_stats) = decoder.decode_protobuf(&raw_pb).unwrap();
+    assert_matches_expected(&raw_out, raw_stats, &expected, &ingest_cfg);
 }
 
 #[test]
@@ -286,10 +288,10 @@ fn zstd_enforces_decoded_size_limit_and_handles_multiframe() {
         .with_max_decoded_bytes(raw_pb.len())
         .unwrap();
     let mut exact_dec = Rw2Decoder::new(exact_cfg);
-    let exact_out = exact_dec
+    let (exact_out, exact_stats) = exact_dec
         .decode_compressed(Compression::Zstd, &zstd_bytes)
         .unwrap();
-    assert_matches_expected(&exact_out, &expected, &ingest_cfg);
+    assert_matches_expected(&exact_out, exact_stats, &expected, &ingest_cfg);
 
     // Corrupting the trailing 4-byte content checksum on the Go fixture must fail with 400.
     let mut bad_checksum = zstd_bytes.clone();
@@ -323,8 +325,8 @@ fn zstd_enforces_decoded_size_limit_and_handles_multiframe() {
 
     let cfg = Rw2Config::default().with_ingest(ingest_cfg.clone());
     let mut decoder = Rw2Decoder::new(cfg);
-    let out = decoder
+    let (out, stats) = decoder
         .decode_compressed(Compression::Zstd, &multiframe)
         .unwrap();
-    assert_matches_expected(&out, &expected, &ingest_cfg);
+    assert_matches_expected(&out, stats, &expected, &ingest_cfg);
 }

@@ -53,9 +53,18 @@ impl Sample {
     }
 }
 
-/// Output of [`ChunkBatchBuilder::finish`], pairing the sorted `RecordBatch` with its [`FileMeta`].
+/// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch` paired with its summary [`FileMeta`].
+///
+/// Built by [`ChunkBatchBuilder::finish`] and [`SortedSeries::build`](crate::SortedSeries::build).
+///
+/// Rows are canonically sorted, not guaranteed unique or coalesced per `series_id`. Batches
+/// from [`ChunkBatchBuilder`], including ingest output, can hold several rows for one series
+/// with overlapping `[min_ts, max_ts]` ranges and duplicate timestamps. Only
+/// [`SortedSeries::build`](crate::SortedSeries::build) and downstream merge coalesce and
+/// deduplicate timestamps per series. Even then, [`SchemaConfig::max_samples_per_chunk`] can
+/// split a series across multiple non-overlapping rows.
 #[derive(Debug, Clone)]
-pub struct BuiltBatch {
+pub struct PromBatch {
     /// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch` in canonical sort order.
     pub batch: RecordBatch,
     /// Summary bounds and statistics computed during batch construction (`size_bytes == 0`).
@@ -158,10 +167,10 @@ impl ChunkBatchBuilder {
         Ok(())
     }
 
-    /// Finalizes the accumulated chunks into a canonically sorted [`BuiltBatch`].
+    /// Finalizes the accumulated chunks into a canonically sorted [`PromBatch`].
     ///
     /// Enforces sort order `(__name__ ASC, [hot_labels ASC], series_id ASC, min_ts ASC)`.
-    pub fn finish(mut self) -> Result<BuiltBatch> {
+    pub fn finish(mut self) -> Result<PromBatch> {
         // Canonical sort order for optimal Vortex RLE/Dict compression and contiguous series scans.
         let (labels, series) = (&self.labels, &self.series);
         self.chunks.sort_by(|a, b| {
@@ -219,7 +228,7 @@ impl ChunkBatchBuilder {
             sample_values,
         };
         let batch = columns.into_batch(hot_variant_schema(&self.config))?;
-        Ok(BuiltBatch { batch, meta })
+        Ok(PromBatch { batch, meta })
     }
 
     /// Summarizes all chunks, which must already be sorted.
