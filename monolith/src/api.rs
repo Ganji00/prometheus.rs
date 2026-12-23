@@ -19,9 +19,15 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use jiff::civil::DateTime;
-use jiff::fmt::strtime::BrokenDownTime;
 use promql_engine::series::{self, Series};
 use promql_engine::{Engine, EngineError, InstantResult, SeriesSource};
+
+// Go's `MinTime` and `MaxTime`. Clients send them as an open-ended start or end,
+// and their years don't fit RFC 3339.
+const MIN_TIME: &str = "-292273086-05-16T16:47:06Z";
+const MIN_TIME_MS: i64 = (i64::MIN / 1000 + 62_135_596_801) * 1000;
+const MAX_TIME: &str = "292277025-08-18T07:12:54.999999999Z";
+const MAX_TIME_MS: i64 = (i64::MAX / 1000 - 62_135_596_801) * 1000 + 999;
 
 /// What every request handler shares.
 pub struct AppState {
@@ -229,9 +235,15 @@ pub fn parse_time(s: &str) -> Result<i64, String> {
         }
         return Ok(secs as i64 * 1000 + (frac * 1000.0).round() as i64);
     }
-    parse_rfc3339(s).ok_or_else(invalid)
+    match s {
+        MIN_TIME => Ok(MIN_TIME_MS),
+        MAX_TIME => Ok(MAX_TIME_MS),
+        _ => parse_rfc3339(s).ok_or_else(invalid),
+    }
 }
 
+/// Matches what Go's `time.Parse(time.RFC3339Nano, s)` accepts, including
+/// a one-digit hour, a comma before the fraction and offsets up to 24:60.
 fn parse_rfc3339(s: &str) -> Option<i64> {
     const EPOCH: DateTime = DateTime::constant(1970, 1, 1, 0, 0, 0, 0);
 
@@ -242,33 +254,52 @@ fn parse_rfc3339(s: &str) -> Option<i64> {
             (local, parse_offset_secs(offset)?)
         }
     };
-    // jiff also accepts signed, padded or shorter fields and second 60, Go does not.
-    if !has_full_date_time(local) || local[17..].starts_with("60") {
+    let (date_time, millis) = match local.split_once(['.', ',']) {
+        Some((date_time, fraction)) => (date_time, parse_fraction_millis(fraction)?),
+        None => (local, 0),
+    };
+    // jiff also accepts signed, padded or shorter fields and second 60.
+    let has_go_shape = matches_shape(date_time, "0000-00-00T00:00:00")
+        || matches_shape(date_time, "0000-00-00T0:00:00");
+    if !has_go_shape || date_time.ends_with(":60") {
         return None;
     }
-    let local = BrokenDownTime::parse("%Y-%m-%dT%H:%M:%S%.f", local)
+    let local_secs = DateTime::strptime("%Y-%m-%dT%H:%M:%S", date_time)
         .ok()?
-        .to_datetime()
-        .ok()?;
-    // `jiff::Timestamp` ends at 9999-12-30T22:00:00Z, so subtract the offset by hand.
-    let local_ms = local.duration_since(EPOCH).as_nanos().div_euclid(1_000_000);
-    Some(i64::try_from(local_ms).ok()? - offset_secs * 1000)
+        .duration_since(EPOCH)
+        .as_secs();
+    Some((local_secs - offset_secs) * 1000 + millis)
+}
+
+fn parse_fraction_millis(digits: &str) -> Option<i64> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    format!("{digits:0<3.3}").parse().ok()
 }
 
 fn parse_offset_secs(s: &str) -> Option<i64> {
-    // jiff accepts offsets up to 25:59, Go stops at hour 24.
-    const LIMIT_SECS: i64 = 25 * 3600;
-
-    let secs = i64::from(BrokenDownTime::parse("%:z", s).ok()?.offset()?.seconds());
-    (secs.abs() < LIMIT_SECS).then_some(secs)
+    let (sign, hh_mm) = match s.strip_prefix('+') {
+        Some(hh_mm) => (1, hh_mm),
+        None => (-1, s.strip_prefix('-')?),
+    };
+    if !matches_shape(hh_mm, "00:00") {
+        return None;
+    }
+    let hours: i64 = hh_mm[..2].parse().ok()?;
+    let minutes: i64 = hh_mm[3..].parse().ok()?;
+    (hours <= 24 && minutes <= 60).then_some(sign * (hours * 60 + minutes) * 60)
 }
 
-fn has_full_date_time(s: &str) -> bool {
-    const SHAPE: &[u8] = b"0000-00-00T00:00:00";
-    s.len() >= SHAPE.len()
-        && s.bytes().zip(SHAPE).all(|(b, &shape)| match shape {
-            b'0' => b.is_ascii_digit(),
-            separator => b == separator,
+/// `0` in `shape` stands for any ASCII digit.
+fn matches_shape(s: &str, shape: &str) -> bool {
+    s.len() == shape.len()
+        && s.bytes().zip(shape.bytes()).all(|(b, expected)| {
+            if expected == b'0' {
+                b.is_ascii_digit()
+            } else {
+                b == expected
+            }
         })
 }
 
@@ -593,6 +624,24 @@ mod tests {
             parse_time("2023-11-14T22:13:20+24:00"),
             Ok(1_699_913_600_000)
         );
+        assert_eq!(
+            parse_time("2023-11-14T22:13:20.1234567891Z"),
+            Ok(1_700_000_000_123)
+        );
+        assert_eq!(parse_time("2023-11-14T22:13:20,05Z"), Ok(1_700_000_000_050));
+        assert_eq!(parse_time("2023-11-14T2:13:20Z"), Ok(1_699_928_000_000));
+        assert_eq!(
+            parse_time("2023-11-14T22:13:20-24:60"),
+            Ok(1_700_090_000_000)
+        );
+        assert_eq!(
+            parse_time("-292273086-05-16T16:47:06Z"),
+            Ok(-9_223_309_901_257_974_000)
+        );
+        assert_eq!(
+            parse_time("292277025-08-18T07:12:54.999999999Z"),
+            Ok(9_223_309_901_257_974_999)
+        );
         assert!(parse_time("yesterday").is_err());
         assert!(parse_time("NaN").is_err());
         assert!(parse_time("1e300").is_err());
@@ -606,6 +655,11 @@ mod tests {
             "2023-11-14T22:13:20",
             "2023-11-14T22:13:2Z",
             "2023-11-14T22:13:20.Z",
+            "2023-11-14T22:13:20.5x",
+            "2023-11-14T22:13:20.5xZ",
+            "2023-11-14T22:13:20.5,5Z",
+            "2023-11-14T22:1:20Z",
+            "2023-11-14T022:13:20Z",
             "2023-11-14t22:13:20Z",
             "2023-11-14T22:13:20z",
             "2023-11-14 22:13:20Z",
@@ -625,6 +679,9 @@ mod tests {
             "abc",
             "é01:00",
             "2023-11-14T22:13:20+25:00",
+            "2023-11-14T22:13:20+01:61",
+            "2023-11-14T22:13:20 01:00",
+            "2023-11-14T22:13:20++1:00",
             "2023-11-14T22:13:20-25:00",
             "2023-11-14T22:13:20+01:00[Europe/Warsaw]",
             "10000-01-01T00:00:00Z",
