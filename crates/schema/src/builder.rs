@@ -56,6 +56,13 @@ impl Sample {
 /// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch` paired with its summary [`FileMeta`].
 ///
 /// Built by [`ChunkBatchBuilder::finish`] and [`SortedSeries::build`](crate::SortedSeries::build).
+///
+/// Rows are canonically sorted, not guaranteed unique or coalesced per `series_id`. Batches
+/// from [`ChunkBatchBuilder`], including ingest output, can hold several rows for one series
+/// with overlapping `[min_ts, max_ts]` ranges and duplicate timestamps. Only
+/// [`SortedSeries::build`](crate::SortedSeries::build) and downstream merge coalesce and
+/// deduplicate timestamps per series. Even then, [`SchemaConfig::max_samples_per_chunk`] can
+/// split a series across multiple non-overlapping rows.
 #[derive(Debug, Clone)]
 pub struct PromBatch {
     /// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch` in canonical sort order.
