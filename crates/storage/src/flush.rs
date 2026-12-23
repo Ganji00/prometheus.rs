@@ -16,7 +16,7 @@
 use std::sync::Arc;
 use std::vec;
 
-use prometheus_schema::BuiltBatch;
+use prometheus_schema::PromBatch;
 
 use crate::Result;
 use crate::log::Table;
@@ -81,7 +81,7 @@ impl SealedTable {
     /// returning this table first once it is dropped. Call [`finish`](Self::finish) to give up its samples. A lower
     /// [`Limits::max_table_samples`](crate::Limits::max_table_samples) avoids this, because it also
     /// limits the number of series per table.
-    pub fn build(&self) -> Result<BuiltBatch> {
+    pub fn build(&self) -> Result<PromBatch> {
         self.owner.build(self.table())
     }
 
@@ -194,7 +194,7 @@ impl SnapshotTable {
     /// Builds the batch with the samples of this table.
     ///
     /// Waits for other builds and fails like [`SealedTable::build`].
-    pub fn build(&self) -> Result<BuiltBatch> {
+    pub fn build(&self) -> Result<PromBatch> {
         self.registration.owner.build(&self.table)
     }
 }

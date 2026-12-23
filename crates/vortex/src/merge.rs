@@ -29,9 +29,9 @@ use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet_variant::Variant;
 use prometheus_schema::{
-    BuiltBatch, COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES,
-    COL_SERIES_ID, ColumnBounds, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_LAYOUT,
-    META_SCHEMA_VERSION, SCHEMA_VERSION, Sample, sample_struct_fields, validate_schema,
+    COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID,
+    ColumnBounds, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_LAYOUT, META_SCHEMA_VERSION,
+    PromBatch, SCHEMA_VERSION, Sample, sample_struct_fields, validate_schema,
 };
 use vortex::buffer::ByteBuffer;
 use vortex::session::VortexSession;
@@ -405,7 +405,7 @@ impl Ord for HeapCursor<'_> {
 }
 
 /// Merges sorted `chunk_hot_variant_v1` Arrow [`RecordBatch`]es into one canonically sorted
-/// [`BuiltBatch`], coalescing overlapping chunks per series and deduplicating equal timestamps.
+/// [`PromBatch`], coalescing overlapping chunks per series and deduplicating equal timestamps.
 ///
 /// Inputs must share the exact same validated `chunk_hot_variant_v1` schema (fields, hot labels,
 /// and metadata) containing only the required core columns and an optional nullable `histogram`
@@ -437,7 +437,7 @@ impl Ord for HeapCursor<'_> {
 pub fn merge_overlapping_batches(
     batches: &[RecordBatch],
     max_samples_per_chunk: Option<usize>,
-) -> Result<BuiltBatch> {
+) -> Result<PromBatch> {
     merge_batches_with_groups(batches, "batch", None, max_samples_per_chunk)
 }
 
@@ -446,7 +446,7 @@ fn merge_batches_with_groups(
     input_kind: &str,
     input_ids: Option<&[usize]>,
     max_samples_per_chunk: Option<usize>,
-) -> Result<BuiltBatch> {
+) -> Result<PromBatch> {
     if batches.is_empty() {
         return Err(Error::InvalidMerge(
             "at least one batch is required".to_owned(),
@@ -491,7 +491,7 @@ fn merge_batches_with_groups(
     }
 
     if views.is_empty() {
-        return Ok(empty_built_batch(target_schema, &hot_labels));
+        return Ok(empty_prom_batch(target_schema, &hot_labels));
     }
 
     let estimated_rows: usize = views
@@ -702,7 +702,7 @@ fn merge_batches_with_groups(
         hot_bounds,
     );
 
-    Ok(BuiltBatch { batch, meta })
+    Ok(PromBatch { batch, meta })
 }
 
 /// Merges overlapping `.vortex` buffers into one canonically sorted `.vortex` buffer and
@@ -828,7 +828,7 @@ async fn load_and_merge_files<P: AsRef<Path>>(
     inputs: &[P],
     schema: &Schema,
     max_samples_per_chunk: Option<usize>,
-) -> Result<BuiltBatch> {
+) -> Result<PromBatch> {
     if inputs.is_empty() {
         return Err(Error::InvalidMerge(
             "at least one input file is required".to_owned(),
@@ -954,7 +954,7 @@ fn sort_and_dedup_keep_last(samples: &mut Vec<Sample>) {
     samples.truncate(write);
 }
 
-fn empty_built_batch(schema: SchemaRef, hot_labels: &[String]) -> BuiltBatch {
+fn empty_prom_batch(schema: SchemaRef, hot_labels: &[String]) -> PromBatch {
     let meta = build_file_meta(
         schema.as_ref(),
         hot_labels,
@@ -965,7 +965,7 @@ fn empty_built_batch(schema: SchemaRef, hot_labels: &[String]) -> BuiltBatch {
         Vec::new(),
         vec![None; hot_labels.len()],
     );
-    BuiltBatch {
+    PromBatch {
         batch: RecordBatch::new_empty(schema),
         meta,
     }
